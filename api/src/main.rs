@@ -637,3 +637,28 @@ async fn start_main_server(
     .await
     .expect("error: failed to initialize axum server");
 }
+
+#[cfg(test)]
+mod migration_tests {
+    use std::collections::HashMap;
+
+    #[test]
+    fn migration_versions_are_unique() {
+        let migrator = sqlx::migrate!();
+        let mut seen: HashMap<(i64, bool), &str> = HashMap::new();
+        for migration in migrator.iter() {
+            let key = (
+                migration.version,
+                migration.migration_type.is_down_migration(),
+            );
+            let previous = seen.insert(key, migration.description.as_ref());
+            assert!(
+                previous.is_none(),
+                "duplicate SQLx migration version {}: {:?} and {:?}",
+                migration.version,
+                previous,
+                migration.description.as_ref(),
+            );
+        }
+    }
+}
