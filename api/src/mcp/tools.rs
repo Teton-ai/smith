@@ -499,15 +499,17 @@ impl SmithMcp {
     ) -> ToolResult {
         let user = current_user(&parts)?;
         let request = (params.canary_device_labels.is_some() || params.canary_device_ids.is_some())
-            .then_some(AxumJson(DeploymentRequest {
+            .then_some(DeploymentRequest {
                 canary_device_labels: params.canary_device_labels,
                 canary_device_ids: params.canary_device_ids,
-            }));
+            });
+        let body = serde_json::to_vec(&request)
+            .map_err(|err| error_result(format!("Failed to serialize request: {err}")))?;
         let AxumJson(deployment) = call(deployment_route::api_release_deployment(
             Path(params.release_id),
             AxumExtension(self.state.clone()),
             AxumExtension(user),
-            request,
+            body.into(),
         ))
         .await?;
         json_result(&deployment)

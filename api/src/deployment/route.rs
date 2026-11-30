@@ -7,6 +7,7 @@ use crate::deployment::{
 };
 use crate::error::ApiError;
 use crate::user::CurrentUser;
+use axum::body::Bytes;
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
@@ -64,13 +65,14 @@ pub async fn api_release_deployment(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
     Extension(current_user): Extension<CurrentUser>,
-    request: Option<Json<DeploymentRequest>>,
+    body: Bytes,
 ) -> Result<Json<Deployment>, ApiError> {
+    let request = parse_deployment_request(&body)?;
     let user_email = current_user_email(&state, &current_user).await;
 
     let release = new_deployment(
         release_id,
-        request.map(|req| req.0),
+        request,
         &state.pg_pool,
         state.config,
         user_email.as_deref(),
@@ -80,6 +82,16 @@ pub async fn api_release_deployment(
         tracing::error!("Failed to create new deployment: {e:?}");
     })?;
     Ok(Json(release))
+}
+
+/// An empty or `null` body means no selection; anything else must parse, so a
+/// malformed selection can't fall back to automatic canaries.
+fn parse_deployment_request(body: &[u8]) -> Result<Option<DeploymentRequest>, ApiError> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("Invalid deployment request: {e}")))
 }
 
 #[utoipa::path(
@@ -322,4 +334,20 @@ pub async fn api_get_deployment_service_health(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((StatusCode::OK, Json(health)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_deployment_request;
+
+    #[test]
+    fn deployment_request_rejects_malformed_bodies() {
+        assert!(matches!(parse_deployment_request(b""), Ok(None)));
+        assert!(matches!(parse_deployment_request(b"null"), Ok(None)));
+        assert!(matches!(
+            parse_deployment_request(br#"{"canary_device_ids":[12]}"#),
+            Ok(Some(_))
+        ));
+        assert!(parse_deployment_request(br#"{"canary_device_ids":["12"]}"#).is_err());
+    }
 }
