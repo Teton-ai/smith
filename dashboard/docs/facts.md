@@ -17,7 +17,7 @@ Use a fact for something only the device knows: a hardware variant, the version 
 
 ## Reporting a fact
 
-Write a file into `/etc/smith/facts.d`. The file name is the fact's name and the file's content is its value:
+Write a file into `/etc/smith/facts.d`. The file name is the fact's name and the file's content is its value. The smith package creates the folder, owned by root, so write facts from your package's install scripts or anything else that runs as root:
 
 ```bash
 echo "variant-b" > /etc/smith/facts.d/example-hardware-variant
@@ -31,7 +31,7 @@ The device then reports:
 }
 ```
 
-A symlink works too. smithd follows it and reports the file it points to, which is the easiest way to publish a value your own daemon already keeps up to date:
+A symlink works too. smithd follows it and reports the file it points to. This is how a daemon that doesn't run as root publishes a value: its package creates the link once at install time, pointing at a file the daemon owns and keeps up to date:
 
 ```bash
 ln -s /var/lib/example/status /etc/smith/facts.d/example-status
