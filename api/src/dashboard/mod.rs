@@ -38,18 +38,19 @@ pub async fn get_registration_counts(
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct Dashboard {
-    pub total_count: u32,
-    pub online_count: u32,
-    pub offline_count: u32,
-    pub outdated_count: u32,
-    pub archived_count: u32,
+    pub total_count: i64,
+    pub online_count: i64,
+    pub offline_count: i64,
+    pub outdated_count: i64,
+    pub archived_count: i64,
 }
 
 impl Dashboard {
     pub async fn new(pool: &PgPool, excluded_labels: &[String]) -> Result<Self, sqlx::Error> {
         // Keep CARDINALITY($1) > 0 inside NOT EXISTS so empty arrays skip the
         // anti-join via a one-time filter while non-empty arrays still use Hash Anti Join.
-        let row = sqlx::query!(
+        sqlx::query_as!(
+            Self,
             r#"
             SELECT
                 COUNT(*) FILTER (WHERE d.archived = false) AS "total_count!",
@@ -79,15 +80,7 @@ impl Dashboard {
             excluded_labels
         )
         .fetch_one(pool)
-        .await?;
-
-        Ok(Self {
-            total_count: u32::try_from(row.total_count).unwrap_or(0),
-            online_count: u32::try_from(row.online_count).unwrap_or(0),
-            offline_count: u32::try_from(row.offline_count).unwrap_or(0),
-            outdated_count: u32::try_from(row.outdated_count).unwrap_or(0),
-            archived_count: u32::try_from(row.archived_count).unwrap_or(0),
-        })
+        .await
     }
 }
 
