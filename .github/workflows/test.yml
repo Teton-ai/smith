@@ -140,7 +140,7 @@ jobs:
         uses: cargo-bins/cargo-binstall@main
 
       - name: Install SQLx CLI
-        run: cargo binstall sqlx-cli@~0.7 --no-confirm --no-symlinks
+        run: cargo binstall sqlx-cli@~0.8 --no-confirm --no-symlinks
 
       - name: Check SQLx
         working-directory: api
@@ -188,6 +188,55 @@ jobs:
 
       - name: Build UI package
         run: npm run build -w @teton/smith-ui
+
+      - name: Report Status
+        if: always()
+        uses: ravsamhq/notify-slack-action@v2
+        with:
+          status: ${{ job.status }}
+          notify_when: 'failure'
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SMITH_TEAM_SLACK_NOTIFICATIONS }}
+
+  migrations:
+    # Runs on release PRs too: two feature PRs can pass alone and collide after merge.
+    if: ${{ github.event.pull_request.draft == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Check unique migration versions
+        run: |
+          python3 - <<'EOF'
+          import os
+          import sys
+
+          by_key = {}
+          for name in sorted(os.listdir("api/migrations")):
+              path = os.path.join("api/migrations", name)
+              if not os.path.isfile(path) or not name.endswith(".sql") or "_" not in name:
+                  continue
+              prefix = name.split("_", 1)[0]
+              try:
+                  version = int(prefix)
+              except ValueError:
+                  print(f"::error::Invalid migration version prefix in {path}")
+                  sys.exit(1)
+              direction = "down" if name.endswith(".down.sql") else "up"
+              by_key.setdefault((version, direction), []).append(name)
+
+          dups = [(v, files) for (v, _), files in sorted(by_key.items()) if len(files) > 1]
+          if dups:
+              for version, files in dups:
+                  joined = ", ".join(files)
+                  print(f"::error::Duplicate SQLx migration version {version}: {joined}")
+              sys.exit(1)
+
+          print(f"Checked {len(by_key)} SQLx migrations: all versions unique.")
+          EOF
 
       - name: Report Status
         if: always()

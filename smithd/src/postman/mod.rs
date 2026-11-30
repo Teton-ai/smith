@@ -16,9 +16,29 @@ use tokio::sync::{mpsc, watch};
 use tokio::time;
 use tracing::{error, info, warn};
 
+mod link;
+pub use link::LinkDelay;
+use link::LinkMonitor;
+
 /// When the api last answered a home poll, with any status; `None` until it
 /// first does.
 pub type LastPoll = watch::Receiver<Option<time::Instant>>;
+
+/// The round trip to the api as the latest home poll reported it.
+pub type LinkDelayWatch = watch::Receiver<Option<LinkDelay>>;
+
+const IDLE_INTERVAL_SECS: u64 = 20;
+const ACTIVE_INTERVAL_SECS: u64 = 1;
+// A download paces itself on the round trip of these posts.
+const DOWNLOAD_POLL_INTERVAL_SECS: u64 = 5;
+
+fn idle_interval_secs(downloading: bool) -> u64 {
+    if downloading {
+        DOWNLOAD_POLL_INTERVAL_SECS
+    } else {
+        IDLE_INTERVAL_SECS
+    }
+}
 
 const CMD_ID_GET_VARIABLES: i32 = -1;
 const CMD_ID_UPDATE_SYSTEM_INFO: i32 = -2;
@@ -131,6 +151,16 @@ struct Postman {
     poll_mode: PollMode,
     services_to_check: Vec<ServiceCheck>,
     last_poll: watch::Sender<Option<time::Instant>>,
+    link: LinkMonitor,
+    link_delay: watch::Sender<Option<LinkDelay>>,
+    downloading: watch::Receiver<bool>,
+}
+
+/// The watch ends the postman shares with the rest of the daemon.
+struct Watches {
+    last_poll: watch::Sender<Option<time::Instant>>,
+    link_delay: watch::Sender<Option<LinkDelay>>,
+    downloading: watch::Receiver<bool>,
 }
 
 #[derive(Debug)]
@@ -144,7 +174,7 @@ impl Postman {
         commander: CommanderHandle,
         magic: MagicHandle,
         session: SessionHandle,
-        last_poll: watch::Sender<Option<time::Instant>>,
+        watches: Watches,
     ) -> Self {
         let network = NetworkClient::default();
 
@@ -162,7 +192,10 @@ impl Postman {
             failing_since: None,
             poll_mode: PollMode::Idle,
             services_to_check: Vec::new(),
-            last_poll,
+            last_poll: watches.last_poll,
+            link: LinkMonitor::default(),
+            link_delay: watches.link_delay,
+            downloading: watches.downloading,
         }
     }
 
@@ -205,8 +238,6 @@ impl Postman {
             commander.insert_result(vec![nm_profiles]).await;
         });
 
-        const IDLE_INTERVAL_SECS: u64 = 20;
-        const ACTIVE_INTERVAL_SECS: u64 = 1;
         const IDLE_THRESHOLD_TICKS: u32 = 60;
 
         // Jittered so a fleet-wide restart does not post in lockstep.
@@ -290,9 +321,19 @@ impl Postman {
                     }
                     let wait = match self.poll_mode {
                         PollMode::Active { .. } => ACTIVE_INTERVAL_SECS,
-                        PollMode::Idle => IDLE_INTERVAL_SECS,
+                        PollMode::Idle => idle_interval_secs(*self.downloading.borrow()),
                     };
                     keep_alive.as_mut().reset(time::Instant::now() + Duration::from_secs(wait));
+                }
+                Ok(()) = self.downloading.changed() => {
+                    // Without this the first faster poll waits out an idle interval.
+                    let soon = time::Instant::now() + Duration::from_secs(DOWNLOAD_POLL_INTERVAL_SECS);
+                    if *self.downloading.borrow_and_update()
+                        && failed_posts == 0
+                        && soon < keep_alive.deadline()
+                    {
+                        keep_alive.as_mut().reset(soon);
+                    }
                 }
                 _ = update_interval.tick() => {
                     if let Some(update) = refresh_system_info(&mut system_info).await {
@@ -417,8 +458,17 @@ impl Postman {
 
         let result = self
             .network
-            .send_compressed_post(&token, "/home", message)
+            .send_compressed_post_timed(&token, "/home", message)
             .await;
+
+        if let Ok((_, response, timing)) = &result
+            && let Some(sample) =
+                link::round_trip(timing.elapsed, timing.body_len, response.headers())
+        {
+            let now = Instant::now();
+            self.link.observe(sample, now);
+            self.link_delay.send_replace(self.link.snapshot(now));
+        }
 
         // Any HTTP answer, even an error status, proves the link works.
         // Also what a settings apply waits for: an overloaded api answering
@@ -432,7 +482,7 @@ impl Postman {
         }
 
         match result {
-            Ok((status_code, response)) => match status_code {
+            Ok((status_code, response, _)) => match status_code {
                 StatusCode::OK => {
                     info!("Posting successful");
                     // The api stored the results even if its answer does not parse.
@@ -526,6 +576,8 @@ impl PostmanHandle {
         commander: CommanderHandle,
         magic: MagicHandle,
         session: SessionHandle,
+        link_delay: watch::Sender<Option<LinkDelay>>,
+        downloading: watch::Receiver<bool>,
     ) -> Self {
         let (_sender, receiver) = mpsc::channel(8);
         let (poll_sender, last_poll) = watch::channel(None);
@@ -536,7 +588,11 @@ impl PostmanHandle {
             commander,
             magic,
             session,
-            poll_sender,
+            Watches {
+                last_poll: poll_sender,
+                link_delay,
+                downloading,
+            },
         );
         tokio::spawn(async move { actor.run().await });
 
@@ -568,6 +624,12 @@ mod tests {
         push_latest(&mut responses, pong(CMD_ID_UPDATE_SYSTEM_INFO, 0));
         let ids: Vec<_> = responses.iter().map(|r| (r.id, r.status)).collect();
         assert_eq!(ids, [(7, 0), (CMD_ID_UPDATE_SYSTEM_INFO, 0)]);
+    }
+
+    #[test]
+    fn idle_polls_every_5_s_while_downloading_and_every_20_s_otherwise() {
+        assert_eq!(idle_interval_secs(false), 20);
+        assert_eq!(idle_interval_secs(true), 5);
     }
 
     #[test]

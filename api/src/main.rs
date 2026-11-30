@@ -62,6 +62,7 @@ mod os;
 mod package;
 mod relay;
 mod release;
+mod restart;
 mod rollout;
 mod sentry;
 pub mod slack;
@@ -82,6 +83,69 @@ pub struct State {
     device_jwt_signer: DeviceJwtSigner,
     upload_permits: Arc<Semaphore>,
     home_permits: Arc<Semaphore>,
+    home_cache: Arc<smith::HomeCache>,
+}
+
+#[cfg(test)]
+impl State {
+    pub(crate) fn test_state(pool: PgPool) -> anyhow::Result<Self> {
+        Self::test_state_with_cdn(pool, None)
+    }
+
+    pub(crate) fn test_state_with_cdn(pool: PgPool, cdn: Option<&str>) -> anyhow::Result<Self> {
+        use ed25519_dalek::pkcs8::EncodePrivateKey;
+        use std::collections::HashMap;
+
+        let pem =
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]).to_pkcs8_pem(Default::default())?;
+        let signer = DeviceJwtSigner::new(pem.as_str(), "upload-test".into(), 3600)?;
+        let config = Box::leak(Box::new(Config {
+            database_url: String::new(),
+            packages_bucket_name: "packages".into(),
+            assets_bucket_name: "upload-assets".into(),
+            data_engine_bucket_name: "upload-sensitive".into(),
+            aws_region: "us-east-1".into(),
+            sentry_url: None,
+            slack_hook_url: None,
+            deployment_slack_hook_url: None,
+            victoria_metrics_client: None,
+            victoria_metrics_read_client: None,
+            ip_api_key: None,
+            registration_ip_allowlist: config::RegistrationIpAllowlist::parse(None)?,
+            auth0_issuer: "http://127.0.0.1".into(),
+            auth0_audience: "upload-test".into(),
+            cloudfront: config::CloudFrontConfig {
+                package_domain_name: String::new(),
+                package_key_pair_id: String::new(),
+                package_private_key: String::new(),
+            },
+            dashboard_excluded_labels: vec![],
+            device_jwt_private_key_pem: pem.to_string(),
+            device_jwt_issuer: "upload-test".into(),
+            device_jwt_ttl_seconds: 3600,
+            known_holders: HashMap::new(),
+            network_gc_interval_seconds: 3600,
+            mcp: None,
+            max_concurrent_uploads: 4,
+            device_upload_cdn_url: cdn.map(str::to_string),
+            upload_token_key: upload_token::UploadTokenKey::new(&"test-key".repeat(8))?,
+        }));
+        Ok(Self {
+            pg_pool: pool,
+            config,
+            public_events: Arc::new(Mutex::new(broadcast::channel(1).0)),
+            authorization: Arc::new(AuthorizationConfig {
+                roles: HashMap::new(),
+            }),
+            accounts: Arc::new(AccountsConfig::default()),
+            jwks_client: DebugJwksClient::init("http://127.0.0.1")
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+            device_jwt_signer: signer,
+            upload_permits: Arc::new(Semaphore::new(4)),
+            home_permits: Arc::new(Semaphore::new(4)),
+            home_cache: Arc::new(smith::HomeCache::new()),
+        })
+    }
 }
 
 // Below the pool's max_connections, so /home posts alone cannot exhaust the pool.
@@ -256,6 +320,7 @@ async fn start_main_server(
         device_jwt_signer,
         upload_permits: Arc::new(Semaphore::new(config.max_concurrent_uploads)),
         home_permits: Arc::new(Semaphore::new(HOME_PERMITS)),
+        home_cache: Arc::new(smith::HomeCache::new()),
     };
 
     // An unreachable device cannot report its own absence, so downtime has to be
@@ -455,9 +520,9 @@ async fn start_main_server(
         .routes(routes!(device::route::get_ledger_for_device))
         .routes(routes!(
             device::route::approve_device,
-            device::route::revoke_device
+            device::route::revoke_device_approval
         ))
-        .routes(routes!(device::route::delete_token))
+        .routes(routes!(device::route::revoke_device))
         .routes(routes!(device::route::update_devices_target_release))
         .routes(routes!(device::route::update_devices_follow_latest))
         .routes(routes!(device::route::get_variables))
@@ -485,6 +550,7 @@ async fn start_main_server(
     let (smith_router, smith_api) = OpenApiRouter::with_openapi(SmithApiDoc::openapi())
         .routes(routes!(smith::route::register_device))
         .routes(routes!(smith::route::home))
+        .routes(routes!(smith::route::restart_poll))
         .routes(routes!(telemetry::route::modem))
         .routes(routes!(telemetry::route::victoria))
         .routes(routes!(smith::route::upload_file))
@@ -509,7 +575,8 @@ async fn start_main_server(
                 }))
                 .layer(RequestDecompressionLayer::new()),
         )
-        .layer(DefaultBodyLimit::max(512000000));
+        .layer(DefaultBodyLimit::max(512000000))
+        .layer(middleware::from_fn(middlewares::server_timing::record));
 
     let (ws_router, _ws_api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(logstream::dashboard_logs_ws))
@@ -571,4 +638,29 @@ async fn start_main_server(
     )
     .await
     .expect("error: failed to initialize axum server");
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use std::collections::HashMap;
+
+    #[test]
+    fn migration_versions_are_unique() {
+        let migrator = sqlx::migrate!();
+        let mut seen: HashMap<(i64, bool), &str> = HashMap::new();
+        for migration in migrator.iter() {
+            let key = (
+                migration.version,
+                migration.migration_type.is_down_migration(),
+            );
+            let previous = seen.insert(key, migration.description.as_ref());
+            assert!(
+                previous.is_none(),
+                "duplicate SQLx migration version {}: {:?} and {:?}",
+                migration.version,
+                previous,
+                migration.description.as_ref(),
+            );
+        }
+    }
 }
