@@ -94,13 +94,22 @@ impl State {
     }
 
     pub(crate) fn test_state_with_cdn(pool: PgPool, cdn: Option<&str>) -> anyhow::Result<Self> {
+        Self::test_state_with_config(pool, |config| {
+            config.device_upload_cdn_url = cdn.map(str::to_string);
+        })
+    }
+
+    pub(crate) fn test_state_with_config(
+        pool: PgPool,
+        configure: impl FnOnce(&mut Config),
+    ) -> anyhow::Result<Self> {
         use ed25519_dalek::pkcs8::EncodePrivateKey;
         use std::collections::HashMap;
 
         let pem =
             ed25519_dalek::SigningKey::from_bytes(&[7; 32]).to_pkcs8_pem(Default::default())?;
         let signer = DeviceJwtSigner::new(pem.as_str(), "upload-test".into(), 3600)?;
-        let config = Box::leak(Box::new(Config {
+        let mut config = Config {
             database_url: String::new(),
             packages_bucket_name: "packages".into(),
             assets_bucket_name: "upload-assets".into(),
@@ -127,12 +136,13 @@ impl State {
             network_gc_interval_seconds: 3600,
             mcp: None,
             max_concurrent_uploads: 4,
-            device_upload_cdn_url: cdn.map(str::to_string),
+            device_upload_cdn_url: None,
             upload_token_key: upload_token::UploadTokenKey::new(&"test-key".repeat(8))?,
-        }));
+        };
+        configure(&mut config);
         Ok(Self {
             pg_pool: pool,
-            config,
+            config: Box::leak(Box::new(config)),
             public_events: Arc::new(Mutex::new(broadcast::channel(1).0)),
             authorization: Arc::new(AuthorizationConfig {
                 roles: HashMap::new(),

@@ -137,7 +137,9 @@ Be careful when the same agent also reads untrusted content, such as device logs
 
 ## Set up the server
 
-This section is for administrators running Smith. The MCP server uses the same Auth0 API as the dashboard (`AUTH0_AUDIENCE`), so there is nothing to deploy or configure in Smith itself. `AUTH0_AUDIENCE` has to be the public URL of the API, for example `https://api.example.com`; otherwise the MCP server stays off.
+This section is for administrators running Smith. Set `MCP_RESOURCE_URL` on the Smith API to its public MCP endpoint, for example `https://api.example.com/mcp`. Register that exact URL as an API identifier in the Auth0 tenant configured by `AUTH0_ISSUER`. Smith uses it as the MCP token audience and continues to use `AUTH0_AUDIENCE` for the dashboard and REST API.
+
+If `MCP_RESOURCE_URL` is unset, Smith uses the existing `AUTH0_AUDIENCE` as the MCP resource. This works when that audience identifies the public Smith server. If it points to another host, MCP clients are sent to that host for discovery. An invalid `MCP_RESOURCE_URL` disables the MCP routes while the rest of the API stays online.
 
 MCP clients log in differently from the dashboard, so the Auth0 tenant needs a one-time change:
 
@@ -146,5 +148,8 @@ MCP clients log in differently from the dashboard, so the Auth0 tenant needs a o
    - **Include Issuer in Authorization Responses**.
    - **Client ID Metadata Document registration**, so MCP clients such as Claude Code register themselves instead of needing an Auth0 application each. If a client fails at registration, also enable **OIDC Dynamic Application Registration**.
 2. **Go to Authentication**, open the connection your team logs in with, and enable **Promote Connection to Domain Level**, so the login page offers it to MCP clients.
+3. **Grant the intended MCP clients access to the Auth0 API**. Auth0 treats clients registered through CIMD or dynamic registration as third-party apps, which need a client grant for the API. See [Auth0's third-party application controls](https://auth0.com/docs/get-started/applications/third-party-applications/security-controls).
 
-The API serves the OAuth protected resource metadata at `/.well-known/oauth-protected-resource`, which points clients at `AUTH0_ISSUER`.
+Provision each Smith account and its role before connecting with a third-party app. Smith uses email to match accounts-file roles, and Auth0's third-party `/userinfo` response only contains the subject identifier.
+
+With `MCP_RESOURCE_URL` configured, the `/mcp` authentication challenge points to `/.well-known/oauth-protected-resource/mcp` on the Smith API host. Verify that the metadata returns the exact configured resource and points clients to `AUTH0_ISSUER`.

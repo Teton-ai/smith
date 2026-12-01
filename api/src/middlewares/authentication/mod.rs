@@ -43,7 +43,8 @@ pub async fn check(
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let (current_user, holder) = authenticate(&state, bearer_token(&headers)).await?;
+    let (current_user, holder) =
+        authenticate(&state, bearer_token(&headers), &state.config.auth0_audience).await?;
 
     request.extensions_mut().insert(current_user);
     request.extensions_mut().insert(holder);
@@ -62,13 +63,14 @@ pub fn bearer_token(headers: &HeaderMap) -> &str {
 
 /// Validates an Auth0 access token and resolves the caller, creating their user
 /// row on first sight.
-pub async fn authenticate(state: &State, token: &str) -> Result<(CurrentUser, Holder), StatusCode> {
-    // Use the shared JwksClient from state
-    let audience = vec![state.config.auth0_audience.clone()];
-
+pub async fn authenticate(
+    state: &State,
+    token: &str,
+    audience: &str,
+) -> Result<(CurrentUser, Holder), StatusCode> {
     let claims = state
         .jwks_client
-        .decode::<Claims>(token, &audience)
+        .decode::<Claims>(token, &[audience])
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
 
