@@ -8,4 +8,7 @@ if [ ! -d /etc/smith ]; then
   echo "/etc/smith folder created."
 fi
 
+# root-only, smithd trusts what's in here. resets owner/mode on every upgrade
+install -d -m 0755 -o root -g root /etc/smith/facts.d
+
 #DEBHELPER#
