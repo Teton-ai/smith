@@ -59,6 +59,7 @@ fn wake_rescue() {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::new("systemctl")
+                .kill_on_drop(true)
                 .args([
                     "kill",
                     "--signal=SIGUSR1",

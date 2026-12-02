@@ -30,6 +30,7 @@ const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
 const POLL_INTERVAL_ENV: &str = "SMITH_RESCUE_POLL_INTERVAL_SECS";
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const MIN_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Short retry after boot before the first poll succeeds (for example while
 /// DNS comes up or before smithd writes the device token).
 const BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -131,14 +132,22 @@ fn poll_interval_from_str(raw: Option<&str>) -> Duration {
         return DEFAULT_POLL_INTERVAL;
     };
     match raw.trim().parse::<u64>() {
-        Ok(secs) if secs >= MIN_POLL_INTERVAL.as_secs() => Duration::from_secs(secs),
-        Ok(secs) => {
+        Ok(secs) if secs < MIN_POLL_INTERVAL.as_secs() => {
             warn!(
                 "{POLL_INTERVAL_ENV}={secs} is below minimum {}s; clamping",
                 MIN_POLL_INTERVAL.as_secs()
             );
             MIN_POLL_INTERVAL
         }
+        Ok(secs) if secs > MAX_POLL_INTERVAL.as_secs() => {
+            warn!(
+                "{POLL_INTERVAL_ENV}={secs} exceeds maximum {}s; using default {}s",
+                MAX_POLL_INTERVAL.as_secs(),
+                DEFAULT_POLL_INTERVAL.as_secs()
+            );
+            DEFAULT_POLL_INTERVAL
+        }
+        Ok(secs) => Duration::from_secs(secs),
         Err(err) => {
             warn!(
                 "Invalid {POLL_INTERVAL_ENV}={raw:?} ({err}); using default {}s",
@@ -659,6 +668,10 @@ mod tests {
             Duration::from_secs(120)
         );
         assert_eq!(poll_interval_from_str(Some("1")), MIN_POLL_INTERVAL);
+        assert_eq!(
+            poll_interval_from_str(Some(&u64::MAX.to_string())),
+            DEFAULT_POLL_INTERVAL
+        );
         assert_eq!(poll_interval_from_str(Some("abc")), DEFAULT_POLL_INTERVAL);
     }
 

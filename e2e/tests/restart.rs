@@ -137,6 +137,20 @@ async fn reboot_and_verify(
     Ok(())
 }
 
+/// Clear any `SMITH_RESCUE_POLL_INTERVAL_SECS` override and restart
+/// `smith-rescue` so it starts a fresh default 30-minute timer.
+async fn reset_rescue_interval(ctx: &Ctx, device_id: i32) -> Result<()> {
+    let reset = enqueue(
+        ctx,
+        device_id,
+        r#"{"FreeForm":{"cmd":"sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && systemctl restart smith-rescue"}}"#,
+    )
+    .await?;
+    let (_, status) = wait_for_response(ctx, reset).await?;
+    ensure!(status == 0, "restoring smith-rescue environment failed");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires running compose stack; use make test.e2e"]
 async fn a_restart_wakes_smith_rescue_through_smithd() -> Result<()> {
@@ -151,11 +165,13 @@ async fn a_restart_wakes_smith_rescue_through_smithd() -> Result<()> {
     if !has_smith_rescue(&ctx, device_id).await? {
         return skip("the device under test has no smith-rescue");
     }
+    // Restart smith-rescue with the default 30-minute interval so a stale timer
+    // with little time left cannot satisfy WAKE_REBOOT_TIMEOUT without SIGUSR1.
+    reset_rescue_interval(&ctx, device_id).await?;
     wait_for_restart_channel(&ctx, device_id).await?;
     let boot_before = device_boot(&ctx, device_id).await?;
 
-    // With the default 30-minute smith-rescue poll interval, completing well
-    // inside WAKE_REBOOT_TIMEOUT proves smithd woke smith-rescue via SIGUSR1.
+    // Completing well inside WAKE_REBOOT_TIMEOUT proves smithd woke smith-rescue via SIGUSR1.
     reboot_and_verify(&ctx, device_id, &boot_before, WAKE_REBOOT_TIMEOUT).await
 }
 
@@ -195,29 +211,30 @@ async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
         r#"{"FreeForm":{"cmd":"kill -STOP $(systemctl show --property=MainPID --value smithd)"}}"#,
     )
     .await?;
-    wait_until("smithd to stop polling /home", REBOOT_TIMEOUT, || async {
-        let stale: bool = sqlx::query_scalar(
-            "SELECT last_ping < now() - make_interval(secs => $2) FROM device WHERE id = $1",
-        )
-        .bind(device_id)
-        .bind(FROZEN_AFTER.as_secs_f64())
-        .fetch_one(&ctx.db)
-        .await
-        .context("reading last_ping")?;
-        Ok(stale.then_some(()))
-    })
-    .await?;
+    let result = async {
+        wait_until("smithd to stop polling /home", REBOOT_TIMEOUT, || async {
+            let stale: bool = sqlx::query_scalar(
+                "SELECT last_ping < now() - make_interval(secs => $2) FROM device WHERE id = $1",
+            )
+            .bind(device_id)
+            .bind(FROZEN_AFTER.as_secs_f64())
+            .fetch_one(&ctx.db)
+            .await
+            .context("reading last_ping")?;
+            Ok(stale.then_some(()))
+        })
+        .await?;
 
-    reboot_and_verify(&ctx, device_id, &boot_before, REBOOT_TIMEOUT).await?;
+        reboot_and_verify(&ctx, device_id, &boot_before, REBOOT_TIMEOUT).await
+    }
+    .await;
 
-    // Restore the default environment so subsequent runs see the 30-minute timer.
-    let cleanup = enqueue(
-        &ctx,
-        device_id,
-        r#"{"FreeForm":{"cmd":"sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && systemctl restart smith-rescue"}}"#,
-    )
-    .await?;
-    let (_, status) = wait_for_response(&ctx, cleanup).await?;
-    ensure!(status == 0, "restoring smith-rescue environment failed");
-    Ok(())
+    // Restore the default environment on both success and failure so later tests
+    // see the 30-minute timer. Preserve the original error if both fail.
+    let cleanup = reset_rescue_interval(&ctx, device_id).await;
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+    }
 }
