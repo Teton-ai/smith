@@ -11,7 +11,7 @@ StartLimitIntervalSec=0
 Type=simple
 Restart=always
 RestartSec=5
-# The poll loop feeds the watchdog each minute, also while it reboots.
+# The poll loop feeds the watchdog every 30 s while sleeping and while it reboots.
 WatchdogSec=5min
 NotifyAccess=main
 # Keep it alive when smithd or another service eats the memory.
