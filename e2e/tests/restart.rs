@@ -143,7 +143,7 @@ async fn reset_rescue_interval(ctx: &Ctx, device_id: i32) -> Result<()> {
     let reset = enqueue(
         ctx,
         device_id,
-        r#"{"FreeForm":{"cmd":"sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && systemctl restart smith-rescue"}}"#,
+        r#"{"FreeForm":{"cmd":"touch /etc/smith/environment && sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && systemctl restart smith-rescue"}}"#,
     )
     .await?;
     let (_, status) = wait_for_response(ctx, reset).await?;
@@ -165,8 +165,14 @@ async fn a_restart_wakes_smith_rescue_through_smithd() -> Result<()> {
     if !has_smith_rescue(&ctx, device_id).await? {
         return skip("the device under test has no smith-rescue");
     }
-    // Restart smith-rescue with the default 30-minute interval so a stale timer
-    // with little time left cannot satisfy WAKE_REBOOT_TIMEOUT without SIGUSR1.
+    // Clear has_restart_channel before restarting smith-rescue so
+    // wait_for_restart_channel proves the fresh process has already installed
+    // its SIGUSR1 handler, completed its startup poll, and entered its 30-minute sleep.
+    sqlx::query("UPDATE device SET has_restart_channel = false WHERE id = $1")
+        .bind(device_id)
+        .execute(&ctx.db)
+        .await
+        .context("clearing has_restart_channel before restart")?;
     reset_rescue_interval(&ctx, device_id).await?;
     wait_for_restart_channel(&ctx, device_id).await?;
     let boot_before = device_boot(&ctx, device_id).await?;
@@ -196,7 +202,7 @@ async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
     let set_interval = enqueue(
         &ctx,
         device_id,
-        r#"{"FreeForm":{"cmd":"sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && echo SMITH_RESCUE_POLL_INTERVAL_SECS=15 >> /etc/smith/environment && systemctl restart smith-rescue"}}"#,
+        r#"{"FreeForm":{"cmd":"touch /etc/smith/environment && sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && echo SMITH_RESCUE_POLL_INTERVAL_SECS=15 >> /etc/smith/environment && systemctl restart smith-rescue"}}"#,
     )
     .await?;
     let (_, status) = wait_for_response(&ctx, set_interval).await?;
@@ -229,9 +235,20 @@ async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
     }
     .await;
 
-    // Restore the default environment on both success and failure so later tests
-    // see the 30-minute timer. Preserve the original error if both fail.
-    let cleanup = reset_rescue_interval(&ctx, device_id).await;
+    // Restore the default environment when smithd is reachable (skip if the
+    // reboot failed and smithd is still SIGSTOPped, to avoid a 90 s hang).
+    let smithd_online: bool = sqlx::query_scalar(
+        "SELECT COALESCE(last_ping > now() - interval '30 seconds', false) FROM device WHERE id = $1",
+    )
+    .bind(device_id)
+    .fetch_one(&ctx.db)
+    .await
+    .unwrap_or(false);
+    let cleanup = if result.is_ok() || smithd_online {
+        reset_rescue_interval(&ctx, device_id).await
+    } else {
+        Ok(())
+    };
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(err), _) => Err(err),

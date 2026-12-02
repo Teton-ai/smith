@@ -67,6 +67,7 @@ enum PollOutcome {
     Reboot,
     Idle,
     Unregistered,
+    Failed,
 }
 
 /// Receives SIGUSR1 wake-ups from smithd without signal handlers or EINTR.
@@ -103,18 +104,25 @@ impl WakeSignal {
                 Ok(0) => continue,
                 Ok(_) => {
                     let mut woken = false;
+                    let mut read_err = false;
                     loop {
                         match self.sfd.read_signal() {
                             Ok(Some(_)) => woken = true,
                             Ok(None) => break,
                             Err(err) => {
                                 warn!("Reading wake signal failed: {err}");
+                                read_err = true;
                                 break;
                             }
                         }
                     }
                     if woken {
                         return true;
+                    }
+                    // Avoid busy-spinning if poll returned readiness (e.g. POLLERR)
+                    // without delivering a readable signal.
+                    if read_err {
+                        std::thread::sleep(chunk);
                     }
                 }
                 Err(nix::errno::Errno::EINTR) => continue,
@@ -158,17 +166,27 @@ fn poll_interval_from_str(raw: Option<&str>) -> Duration {
     }
 }
 
-fn next_wait(
-    polled_once: bool,
-    outcome: Result<PollOutcome, ()>,
-    poll_interval: Duration,
-) -> Duration {
+fn poll_interval_from_env() -> Duration {
+    match std::env::var(POLL_INTERVAL_ENV) {
+        Ok(raw) => poll_interval_from_str(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => DEFAULT_POLL_INTERVAL,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            warn!(
+                "{POLL_INTERVAL_ENV} is not valid UTF-8; using default {}s",
+                DEFAULT_POLL_INTERVAL.as_secs()
+            );
+            DEFAULT_POLL_INTERVAL
+        }
+    }
+}
+
+fn next_wait(polled_once: bool, outcome: PollOutcome, poll_interval: Duration) -> Duration {
     match outcome {
-        Ok(PollOutcome::Idle) => poll_interval,
-        Ok(PollOutcome::Unregistered) => BOOT_RETRY_INTERVAL.min(poll_interval),
-        Ok(PollOutcome::Reboot) => ERROR_RETRY_INTERVAL.min(poll_interval),
-        Err(()) if !polled_once => BOOT_RETRY_INTERVAL.min(poll_interval),
-        Err(()) => ERROR_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Idle => poll_interval,
+        PollOutcome::Unregistered => BOOT_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Reboot => ERROR_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Failed if !polled_once => BOOT_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Failed => ERROR_RETRY_INTERVAL.min(poll_interval),
     }
 }
 
@@ -187,7 +205,7 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let poll_interval = poll_interval_from_str(std::env::var(POLL_INTERVAL_ENV).ok().as_deref());
+    let poll_interval = poll_interval_from_env();
     info!(
         "smith-rescue {} running (poll interval {}s)",
         env!("CARGO_PKG_VERSION"),
@@ -227,16 +245,16 @@ fn main() {
                 polled_once = true;
                 info!("A Restart waits for this boot; rebooting");
                 reboot::reboot(&mut device);
-                Ok(PollOutcome::Reboot)
+                PollOutcome::Reboot
             }
             Ok(PollOutcome::Idle) => {
                 polled_once = true;
-                Ok(PollOutcome::Idle)
+                PollOutcome::Idle
             }
-            Ok(PollOutcome::Unregistered) => Ok(PollOutcome::Unregistered),
+            Ok(other) => other,
             Err(err) => {
                 warn!("Restart poll failed: {err:#}");
-                Err(())
+                PollOutcome::Failed
             }
         };
         let wait = next_wait(polled_once, outcome, poll_interval);
@@ -678,21 +696,27 @@ mod tests {
     #[test]
     fn next_wait_retries_fast_on_boot_and_sleeps_long_when_idle() {
         let long = Duration::from_secs(1800);
-        assert_eq!(next_wait(false, Err(()), long), BOOT_RETRY_INTERVAL);
         assert_eq!(
-            next_wait(false, Ok(PollOutcome::Unregistered), long),
+            next_wait(false, PollOutcome::Failed, long),
             BOOT_RETRY_INTERVAL
         );
-        assert_eq!(next_wait(true, Ok(PollOutcome::Idle), long), long);
-        assert_eq!(next_wait(true, Err(()), long), ERROR_RETRY_INTERVAL);
         assert_eq!(
-            next_wait(true, Ok(PollOutcome::Reboot), long),
+            next_wait(false, PollOutcome::Unregistered, long),
+            BOOT_RETRY_INTERVAL
+        );
+        assert_eq!(next_wait(true, PollOutcome::Idle, long), long);
+        assert_eq!(
+            next_wait(true, PollOutcome::Failed, long),
+            ERROR_RETRY_INTERVAL
+        );
+        assert_eq!(
+            next_wait(true, PollOutcome::Reboot, long),
             ERROR_RETRY_INTERVAL
         );
 
         let short = Duration::from_secs(5);
-        assert_eq!(next_wait(false, Err(()), short), short);
-        assert_eq!(next_wait(true, Err(()), short), short);
+        assert_eq!(next_wait(false, PollOutcome::Failed, short), short);
+        assert_eq!(next_wait(true, PollOutcome::Failed, short), short);
     }
 
     #[test]
