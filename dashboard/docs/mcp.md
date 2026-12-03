@@ -109,7 +109,7 @@ The server exposes the following tools.
 | | `set_release_lts` | Mark or unmark a release as LTS |
 | | `yank_release` | Withdraw a release |
 | | `promote_release_candidate` | Turn a release candidate into a regular release |
-| **Deployments** | `deploy_release` | Deploy a release to canary devices, chosen by labels or ids |
+| **Deployments** | `deploy_release` | Deploy a stable release to automatic canaries, or a release candidate to devices chosen by labels or ids |
 | | `get_deployment` | Canary progress and unhealthy services for a deployment |
 | | `confirm_full_rollout` | Roll a deployment out to the whole fleet |
 | **Troubleshooting** | `get_device_logs` | Fetch journal logs from a device |
