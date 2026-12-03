@@ -112,6 +112,7 @@ impl State {
             victoria_metrics_client: None,
             victoria_metrics_read_client: None,
             ip_api_key: None,
+            registration_ip_allowlist: config::RegistrationIpAllowlist::parse(None)?,
             auth0_issuer: "http://127.0.0.1".into(),
             auth0_audience: "upload-test".into(),
             cloudfront: config::CloudFrontConfig {
@@ -363,6 +364,7 @@ async fn start_main_server(
     let (protected_router, protected_api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(dashboard::route::get_dashboard))
         .routes(routes!(dashboard::route::get_registration_counts))
+        .routes(routes!(dashboard::route::get_registration_access))
         .routes(routes!(dashboard::route::get_unhealthy_services))
         .routes(routes!(auth::route::verify_token))
         .routes(routes!(
