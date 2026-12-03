@@ -77,13 +77,11 @@ impl CloudFrontConfig {
 
 /// The remote MCP server at `/mcp`.
 ///
-/// It reuses the dashboard's Auth0 API as its OAuth resource, so MCP clients
-/// get the same tokens as the dashboard. MCP clients accept a resource that is
-/// a parent of the server URL, which is why `https://api.example.com` works for
-/// `https://api.example.com/mcp`.
+/// A separate OAuth resource is needed when the dashboard audience does not
+/// identify the public Smith server.
 #[derive(Debug)]
 pub struct McpConfig {
-    /// `AUTH0_AUDIENCE`: the resource identifier clients request tokens for.
+    /// The public resource identifier and the audience MCP accepts in tokens.
     pub resource_url: String,
     /// RFC 9728 metadata location: the well-known path inserted before the
     /// resource URL's path.
@@ -93,36 +91,46 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
-    /// None when the audience is not an absolute URL: an MCP resource has to be
-    /// one, but that should not stop the rest of the API from starting.
-    fn from_audience(auth0_audience: &str) -> Option<Self> {
-        match Self::from_url(auth0_audience.to_string()) {
+    pub(crate) fn resolve(auth0_audience: &str, mcp_resource_url: Option<&str>) -> Option<Self> {
+        let (setting, resource_url) = match mcp_resource_url {
+            Some(url) => ("MCP_RESOURCE_URL", url),
+            None => ("AUTH0_AUDIENCE", auth0_audience),
+        };
+
+        let config = Self::from_url(resource_url, mcp_resource_url.is_some());
+        match config {
             Ok(mcp) => {
                 info!(resource_url = %mcp.resource_url, "Configured MCP server");
                 Some(mcp)
             }
             Err(err) => {
-                warn!("MCP server disabled: AUTH0_AUDIENCE is not usable as a resource URL: {err}");
+                warn!("MCP server disabled: {setting} is not usable as a resource URL: {err}");
                 None
             }
         }
     }
 
-    fn from_url(resource_url: String) -> anyhow::Result<Self> {
-        let url = reqwest::Url::parse(&resource_url).context("must be an absolute URL")?;
+    fn from_url(resource_url: &str, explicit: bool) -> anyhow::Result<Self> {
+        let url = reqwest::Url::parse(resource_url).context("must be an absolute URL")?;
         let host = url.host_str().context("must include a host")?;
+        let origin = url.origin().ascii_serialization();
+        if explicit {
+            anyhow::ensure!(
+                url.scheme() == "https" && resource_url == format!("{origin}/mcp"),
+                "must be the canonical public HTTPS URL ending in /mcp"
+            );
+        }
         let mut allowed_hosts = vec![host.to_string()];
         if let Some(port) = url.port() {
             allowed_hosts.push(format!("{host}:{port}"));
         }
         let resource_metadata_url = format!(
-            "{}/.well-known/oauth-protected-resource{}",
-            url.origin().ascii_serialization(),
+            "{origin}/.well-known/oauth-protected-resource{}",
             url.path().trim_end_matches('/')
         );
 
         Ok(McpConfig {
-            resource_url,
+            resource_url: resource_url.to_owned(),
             resource_metadata_url,
             allowed_hosts,
         })
@@ -135,7 +143,7 @@ mod mcp_config_tests {
 
     #[test]
     fn origin_audience_serves_metadata_at_the_root() -> anyhow::Result<()> {
-        let mcp = McpConfig::from_url("https://api.example.com".to_string())?;
+        let mcp = McpConfig::from_url("https://api.example.com", false)?;
         assert_eq!(mcp.resource_url, "https://api.example.com");
         assert_eq!(
             mcp.resource_metadata_url,
@@ -147,12 +155,12 @@ mod mcp_config_tests {
 
     #[test]
     fn non_url_audience_disables_mcp() {
-        assert!(McpConfig::from_audience("smith-api").is_none());
+        assert!(McpConfig::resolve("smith-api", None).is_none());
     }
 
     #[test]
     fn metadata_url_inserts_well_known_before_the_path() -> anyhow::Result<()> {
-        let mcp = McpConfig::from_url("https://api.example.com/mcp".to_string())?;
+        let mcp = McpConfig::from_url("https://api.example.com/mcp", true)?;
         assert_eq!(mcp.resource_url, "https://api.example.com/mcp");
         assert_eq!(
             mcp.resource_metadata_url,
@@ -164,7 +172,7 @@ mod mcp_config_tests {
 
     #[test]
     fn explicit_ports_are_allowed_hosts_too() -> anyhow::Result<()> {
-        let mcp = McpConfig::from_url("http://localhost:8080/mcp".to_string())?;
+        let mcp = McpConfig::from_url("http://localhost:8080/mcp", false)?;
         assert_eq!(
             mcp.resource_metadata_url,
             "http://localhost:8080/.well-known/oauth-protected-resource/mcp"
@@ -175,7 +183,25 @@ mod mcp_config_tests {
 
     #[test]
     fn relative_urls_are_rejected() {
-        assert!(McpConfig::from_url("/mcp".to_string()).is_err());
+        assert!(McpConfig::from_url("/mcp", false).is_err());
+    }
+
+    #[test]
+    fn invalid_explicit_resources_disable_mcp_without_falling_back() {
+        for resource in [
+            "",
+            "http://api.example.com/mcp",
+            "https://api.example.com",
+            "https://api.example.com/mcp/",
+            "https://api.example.com/mcp?other=1",
+            "https://api.example.com/mcp#fragment",
+            "https://user@api.example.com/mcp",
+        ] {
+            assert!(
+                McpConfig::resolve("https://api.example.com", Some(resource)).is_none(),
+                "{resource}"
+            );
+        }
     }
 }
 
@@ -323,7 +349,14 @@ impl Config {
         _ = dotenvy::dotenv();
 
         let auth0_audience = env::var("AUTH0_AUDIENCE").context("AUTH0_AUDIENCE is required.")?;
-        let mcp = McpConfig::from_audience(&auth0_audience);
+        let mcp = match env::var("MCP_RESOURCE_URL") {
+            Ok(resource_url) => McpConfig::resolve(&auth0_audience, Some(&resource_url)),
+            Err(env::VarError::NotPresent) => McpConfig::resolve(&auth0_audience, None),
+            Err(env::VarError::NotUnicode(_)) => {
+                warn!("MCP server disabled: MCP_RESOURCE_URL is not valid UTF-8");
+                None
+            }
+        };
 
         Ok(Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required.")?,

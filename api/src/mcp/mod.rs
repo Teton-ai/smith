@@ -1,8 +1,8 @@
 //! Remote MCP server, so agents can drive Smith with the caller's own identity.
 //!
 //! The API is only an OAuth resource server here: clients discover Auth0 from
-//! the protected-resource metadata, log the user in there, and present the same
-//! kind of token the dashboard uses (audience `AUTH0_AUDIENCE`).
+//! the protected-resource metadata, log the user in there, and present an
+//! access token issued for the advertised resource.
 
 use crate::State;
 use crate::config::McpConfig;
@@ -64,8 +64,8 @@ async fn require_token(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let token = bearer_token(request.headers()).to_owned();
-    match authenticate(&state, &token).await {
+    let token = bearer_token(request.headers());
+    match authenticate(&state, token, &mcp.resource_url).await {
         Ok((current_user, _holder)) => {
             request.extensions_mut().insert(current_user);
             next.run(request).await
@@ -104,4 +104,53 @@ async fn protected_resource_metadata(Extension(state): Extension<State>) -> Resp
         "resource_name": "Smith",
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context;
+    use axum::body::{Body, to_bytes};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mcp_discovery_uses_the_mcp_resource_with_a_shared_api_audience() -> anyhow::Result<()>
+    {
+        let resource = "https://api.smith.example/mcp";
+        let metadata_url = "https://api.smith.example/.well-known/oauth-protected-resource/mcp";
+        let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/smith")?;
+        let state = State::test_state_with_config(pool, |config| {
+            config.auth0_audience = "https://example.com".into();
+            config.mcp = McpConfig::resolve(&config.auth0_audience, Some(resource));
+        })?;
+        let app = router(state.clone()).layer(Extension(state));
+
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(resource).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .context("missing OAuth discovery challenge")?
+                .to_str()?,
+            format!("Bearer resource_metadata=\"{metadata_url}\"")
+        );
+
+        let response = app
+            .oneshot(Request::builder().uri(metadata_url).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(metadata["resource"], resource);
+        assert_eq!(
+            metadata["authorization_servers"],
+            json!(["http://127.0.0.1"])
+        );
+        Ok(())
+    }
 }
