@@ -457,6 +457,8 @@ pub struct HomePostResponse {
     pub target_release_id: Option<i32>,
     #[serde(default)]
     pub services: Vec<ServiceCheck>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart_pending: bool,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -894,6 +896,7 @@ mod tests {
                 id: 1,
                 name: "smithd".to_string(),
             }],
+            restart_pending: false,
         };
 
         let fixture: Value =
@@ -908,6 +911,16 @@ mod tests {
         assert_eq!(parsed.target_release_id, Some(7));
         assert_eq!(parsed.commands.len(), 4);
         assert_eq!(parsed.services.len(), 1);
+        assert!(!parsed.restart_pending);
+
+        let wake = HomePostResponse {
+            restart_pending: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&wake).unwrap();
+        assert_eq!(encoded["restart_pending"], true);
+        let decoded: HomePostResponse = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.restart_pending);
     }
 
     #[test]

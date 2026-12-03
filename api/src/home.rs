@@ -14,12 +14,6 @@ use tokio::time::Instant;
 use tracing::debug;
 use tracing::error;
 
-pub struct CommandsDB {
-    id: i32,
-    cmd: Value,
-    continue_on_error: bool,
-}
-
 /// Postgres `json`/`jsonb` cannot store U+0000, even though it is valid UTF-8 and
 /// valid JSON. Command output (e.g. `cat` on a binary file) can contain NUL bytes,
 /// which would otherwise fail the insert and leave the command stuck as "executing".
@@ -701,21 +695,28 @@ async fn save_response(
     Ok(true)
 }
 
+#[derive(Default, Debug)]
+pub struct FetchedCommands {
+    pub commands: Vec<SafeCommandRequest>,
+    /// True when an unfetched Restart waits for smith-rescue, so smithd can
+    /// wake smith-rescue immediately instead of waiting for its timer.
+    pub restart_pending: bool,
+}
+
 pub async fn get_commands(
     device_id: i32,
     device_serial_number: &str,
     pool: &PgPool,
-) -> Result<Vec<SafeCommandRequest>, sqlx::Error> {
+) -> Result<FetchedCommands, sqlx::Error> {
     // Single atomic CTE avoids explicit BEGIN/COMMIT round trips on every poll
     // while keeping FOR UPDATE serialization against concurrent queue_latest refreshes.
-    let fetched_commands: Vec<CommandsDB> = sqlx::query_as!(
-        CommandsDB,
+    let rows = sqlx::query!(
         r#"
-            WITH fetched AS (
-                SELECT
-                    id,
-                    cmd,
-                    continue_on_error
+            WITH device_rescue AS (
+                SELECT has_restart_channel FROM device WHERE id = $1
+            ),
+            fetched AS (
+                SELECT id
                 FROM command_queue
                 WHERE device_id = $1
                   AND fetched = false
@@ -724,9 +725,7 @@ pub async fn get_commands(
                   -- smith-rescue takes Restarts once it has polled /smith/restart.
                   AND NOT (
                       cmd::jsonb = '"Restart"'::jsonb
-                      AND EXISTS (
-                          SELECT 1 FROM device WHERE id = $1 AND has_restart_channel
-                      )
+                      AND COALESCE((SELECT has_restart_channel FROM device_rescue), false)
                   )
                 ORDER BY id
                 LIMIT $2
@@ -737,13 +736,27 @@ pub async fn get_commands(
                 SET fetched_at = CURRENT_TIMESTAMP, fetched = true
                 WHERE id IN (SELECT id FROM fetched)
                 RETURNING id, cmd, continue_on_error
+            ),
+            pending_restart AS (
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM command_queue
+                    WHERE device_id = $1
+                      AND fetched = false
+                      AND canceled = false
+                      AND available_at <= now()
+                      AND cmd::jsonb = '"Restart"'::jsonb
+                      AND COALESCE((SELECT has_restart_channel FROM device_rescue), false)
+                ) AS restart_pending
             )
             SELECT
-                id AS "id!",
-                cmd AS "cmd!",
-                continue_on_error AS "continue_on_error!"
-            FROM marked
-            ORDER BY id
+                m.id AS "id?",
+                m.cmd AS "cmd?",
+                m.continue_on_error AS "continue_on_error?",
+                p.restart_pending AS "restart_pending!"
+            FROM pending_restart p
+            LEFT JOIN marked m ON true
+            ORDER BY m.id
         "#,
         device_id,
         COMMANDS_PER_ANSWER
@@ -751,24 +764,37 @@ pub async fn get_commands(
     .fetch_all(pool)
     .await?;
 
-    Ok(fetched_commands
+    let restart_pending = rows.first().is_some_and(|row| row.restart_pending);
+    let commands = rows
         .into_iter()
-        .filter_map(|cmd| match serde_json::from_value(cmd.cmd) {
-            Ok(command) => Some(SafeCommandRequest {
-                id: cmd.id,
-                command,
-                continue_on_error: cmd.continue_on_error,
-            }),
-            Err(err) => {
-                error!(
-                    serial_number = device_serial_number,
-                    cmd_id = cmd.id,
-                    "Failed to deserialize command from database: {err}"
-                );
-                None
+        .filter_map(|row| {
+            let (Some(id), Some(cmd), Some(continue_on_error)) =
+                (row.id, row.cmd, row.continue_on_error)
+            else {
+                return None;
+            };
+            match serde_json::from_value(cmd) {
+                Ok(command) => Some(SafeCommandRequest {
+                    id,
+                    command,
+                    continue_on_error,
+                }),
+                Err(err) => {
+                    error!(
+                        serial_number = device_serial_number,
+                        cmd_id = id,
+                        "Failed to deserialize command from database: {err}"
+                    );
+                    None
+                }
             }
         })
-        .collect())
+        .collect();
+
+    Ok(FetchedCommands {
+        commands,
+        restart_pending,
+    })
 }
 
 /// Refreshes `checked_at` periodically even when a service stays healthy so
@@ -1718,15 +1744,21 @@ mod tests {
         .await?;
 
         let fetched = get_commands(device_id, "cmd-dev", &pool).await?;
-        let [first, second] = fetched.as_slice() else {
-            anyhow::bail!("expected 2 fetched commands, got {}", fetched.len());
+        assert!(!fetched.restart_pending);
+        let [first, second] = fetched.commands.as_slice() else {
+            anyhow::bail!(
+                "expected 2 fetched commands, got {}",
+                fetched.commands.len()
+            );
         };
         assert_eq!((first.id, second.id), (first_id, second_id));
         assert!(!first.continue_on_error);
         assert!(second.continue_on_error);
 
         // Second poll sees zero pending commands.
-        assert!(get_commands(device_id, "cmd-dev", &pool).await?.is_empty());
+        let second_poll = get_commands(device_id, "cmd-dev", &pool).await?;
+        assert!(second_poll.commands.is_empty());
+        assert!(!second_poll.restart_pending);
 
         let marked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM command_queue

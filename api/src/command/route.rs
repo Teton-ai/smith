@@ -1608,7 +1608,7 @@ mod stagger_tests {
                 let fetched = get_commands(device_id, &serial_numbers[&device_id], &pool)
                     .await
                     .expect("get_commands should succeed");
-                fetch_results.push((device_id, is_deferred, fetched.len()));
+                fetch_results.push((device_id, is_deferred, fetched.commands.len()));
             }
         }
 
