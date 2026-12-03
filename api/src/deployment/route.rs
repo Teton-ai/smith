@@ -338,16 +338,25 @@ pub async fn api_get_deployment_service_health(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_deployment_request;
+    use super::{ApiError, parse_deployment_request};
 
     #[test]
     fn deployment_request_rejects_malformed_bodies() {
         assert!(matches!(parse_deployment_request(b""), Ok(None)));
         assert!(matches!(parse_deployment_request(b"null"), Ok(None)));
+        assert!(matches!(parse_deployment_request(b"{}"), Ok(Some(_))));
         assert!(matches!(
             parse_deployment_request(br#"{"canary_device_ids":[12]}"#),
             Ok(Some(_))
         ));
         assert!(parse_deployment_request(br#"{"canary_device_ids":["12"]}"#).is_err());
+    }
+
+    #[test]
+    fn deployment_request_rejects_unknown_fields() {
+        assert!(matches!(
+            parse_deployment_request(br#"{"canary_device_id":[12]}"#),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 }

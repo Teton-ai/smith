@@ -31,6 +31,7 @@ pub struct Deployment {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeploymentRequest {
     /// Select release-candidate devices by labels. Stable releases choose canaries automatically.
     /// e.g. `canary_device_labels=["label1=a", "label2=b"]`
