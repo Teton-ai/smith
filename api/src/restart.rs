@@ -200,30 +200,47 @@ mod tests {
         let early = queue(&pool, device, r#""Restart""#).await?;
 
         // Before smith-rescue has ever polled, /home still hands out Restarts.
-        let fetched_ids: Vec<i32> = crate::home::get_commands(device, "d", &pool)
-            .await?
-            .iter()
-            .map(|c| c.id)
-            .collect();
+        let early_fetch = crate::home::get_commands(device, "d", &pool).await?;
+        let fetched_ids: Vec<i32> = early_fetch.commands.iter().map(|c| c.id).collect();
         assert_eq!(fetched_ids, [early]);
+        assert!(!early_fetch.restart_pending);
         assert!(fetched(&pool, early).await?);
 
-        // Once smith-rescue polls, /home leaves Restarts to /smith/restart.
+        // Once smith-rescue polls, /home leaves Restarts to /smith/restart and
+        // flags restart_pending so smithd can wake smith-rescue immediately.
         assert_eq!(poll(&pool, device, Uuid::new_v4()).await?, None);
         let after_poll = queue(&pool, device, r#""Restart""#).await?;
         let ping = queue(&pool, device, r#""Ping""#).await?;
 
-        let fetched_ids: Vec<i32> = crate::home::get_commands(device, "d", &pool)
-            .await?
-            .iter()
-            .map(|c| c.id)
-            .collect();
+        let rescue_fetch = crate::home::get_commands(device, "d", &pool).await?;
+        let fetched_ids: Vec<i32> = rescue_fetch.commands.iter().map(|c| c.id).collect();
         assert_eq!(fetched_ids, [ping]);
+        assert!(rescue_fetch.restart_pending);
         assert!(!fetched(&pool, after_poll).await?);
 
+        // Once smith-rescue claims the Restart, /home stops flagging restart_pending.
         let boot = Uuid::new_v4();
         assert_eq!(poll(&pool, device, boot).await?, Some(boot));
         assert!(fetched(&pool, after_poll).await?);
+        assert!(
+            !crate::home::get_commands(device, "d", &pool)
+                .await?
+                .restart_pending
+        );
+
+        // A future-scheduled Restart does not wake smith-rescue early.
+        let staggered = queue(&pool, device, r#""Restart""#).await?;
+        sqlx::query(
+            "UPDATE command_queue SET available_at = now() + interval '5 minutes' WHERE id = $1",
+        )
+        .bind(staggered)
+        .execute(&pool)
+        .await?;
+        assert!(
+            !crate::home::get_commands(device, "d", &pool)
+                .await?
+                .restart_pending
+        );
         Ok(())
     }
 }

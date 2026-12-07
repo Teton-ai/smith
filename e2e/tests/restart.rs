@@ -10,8 +10,10 @@ use smith_e2e::{
 use sqlx::Row;
 use std::time::Duration;
 
-/// A poll each minute, the reboot, the container start, and the first poll of
-/// the new boot.
+/// Fast path when smithd wakes smith-rescue (20 s /home tick + reboot + 10 s boot retry).
+const WAKE_REBOOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Timer fallback when smithd is frozen (with SMITH_RESCUE_POLL_INTERVAL_SECS=15
+/// on HEAD, or 60 s on released smith-rescue).
 const REBOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// smithd polls /home at least every 20 s, so a stale last_ping means it is frozen.
 const FROZEN_AFTER: Duration = Duration::from_secs(45);
@@ -72,44 +74,35 @@ async fn device_boot(ctx: &Ctx, device_id: i32) -> Result<String> {
     Ok(boot)
 }
 
-#[tokio::test]
-#[ignore = "requires running compose stack; use make test.e2e"]
-async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
-    let ctx = Ctx::connect().await?;
-    wait_for_api(&ctx).await?;
-    seed_minimum(&ctx).await?;
-    let device_id = ensure_device_online(&ctx).await?;
-
-    if !has_restart_channel(&ctx).await? {
-        return skip("the api under test has no restart channel");
-    }
-    if !has_smith_rescue(&ctx, device_id).await? {
-        return skip("the device under test has no smith-rescue");
-    }
-    let boot_before = device_boot(&ctx, device_id).await?;
-
-    // SIGSTOP leaves smithd running but stuck: no poll loop, no executor.
-    enqueue(
-        &ctx,
-        device_id,
-        r#"{"FreeForm":{"cmd":"kill -STOP $(systemctl show --property=MainPID --value smithd)"}}"#,
+/// Wait for `smith-rescue` to poll `/smith/restart` at least once so
+/// `device.has_restart_channel` is true and `/home` leaves Restarts to it.
+async fn wait_for_restart_channel(ctx: &Ctx, device_id: i32) -> Result<()> {
+    wait_until(
+        "smith-rescue to poll /smith/restart",
+        WAKE_REBOOT_TIMEOUT,
+        || async {
+            let ready: bool =
+                sqlx::query_scalar("SELECT has_restart_channel FROM device WHERE id = $1")
+                    .bind(device_id)
+                    .fetch_one(&ctx.db)
+                    .await
+                    .context("reading has_restart_channel")?;
+            Ok(ready.then_some(()))
+        },
     )
-    .await?;
-    wait_until("smithd to stop polling /home", REBOOT_TIMEOUT, || async {
-        let stale: bool = sqlx::query_scalar(
-            "SELECT last_ping < now() - make_interval(secs => $2) FROM device WHERE id = $1",
-        )
-        .bind(device_id)
-        .bind(FROZEN_AFTER.as_secs_f64())
-        .fetch_one(&ctx.db)
-        .await
-        .context("reading last_ping")?;
-        Ok(stale.then_some(()))
-    })
-    .await?;
+    .await
+}
 
-    let restart = enqueue(&ctx, device_id, r#""Restart""#).await?;
-    let (message, status) = wait_until("the api to record the reboot", REBOOT_TIMEOUT, || async {
+/// Queue a Restart, wait for the API to record the boot-id transition, and
+/// verify the device comes back on that new boot.
+async fn reboot_and_verify(
+    ctx: &Ctx,
+    device_id: i32,
+    boot_before: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let restart = enqueue(ctx, device_id, r#""Restart""#).await?;
+    let (message, status) = wait_until("the api to record the reboot", timeout, || async {
         let row = sqlx::query(
             "SELECT response->'Restart'->>'message' AS message, status
                  FROM command_response WHERE command_id = $1",
@@ -129,17 +122,136 @@ async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
     ensure!(status == 0, "Restart finished with status {status}");
     let message = message.unwrap_or_default();
     ensure!(
-        message.contains(&boot_before),
+        message.contains(boot_before),
         "the result does not name the boot that ended: {message}"
     );
 
     // The new boot runs a fresh smithd that answers commands again.
-    ensure_device_online(&ctx).await?;
-    let boot_after = device_boot(&ctx, device_id).await?;
+    ensure_device_online(ctx).await?;
+    let boot_after = device_boot(ctx, device_id).await?;
     ensure!(boot_after != boot_before, "the device did not reboot");
     ensure!(
         message.contains(&boot_after),
         "the result does not name the new boot: {message}"
     );
     Ok(())
+}
+
+/// Clear any `SMITH_RESCUE_POLL_INTERVAL_SECS` override and restart
+/// `smith-rescue` so it starts a fresh default 30-minute timer.
+async fn reset_rescue_interval(ctx: &Ctx, device_id: i32) -> Result<()> {
+    let reset = enqueue(
+        ctx,
+        device_id,
+        r#"{"FreeForm":{"cmd":"touch /etc/smith/environment && sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && systemctl restart smith-rescue"}}"#,
+    )
+    .await?;
+    let (_, status) = wait_for_response(ctx, reset).await?;
+    ensure!(status == 0, "restoring smith-rescue environment failed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires running compose stack; use make test.e2e"]
+async fn a_restart_wakes_smith_rescue_through_smithd() -> Result<()> {
+    let ctx = Ctx::connect().await?;
+    wait_for_api(&ctx).await?;
+    seed_minimum(&ctx).await?;
+    let device_id = ensure_device_online(&ctx).await?;
+
+    if !has_restart_channel(&ctx).await? {
+        return skip("the api under test has no restart channel");
+    }
+    if !has_smith_rescue(&ctx, device_id).await? {
+        return skip("the device under test has no smith-rescue");
+    }
+    // Clear has_restart_channel before restarting smith-rescue so
+    // wait_for_restart_channel proves the fresh process has already installed
+    // its SIGUSR1 handler, completed its startup poll, and entered its 30-minute sleep.
+    sqlx::query("UPDATE device SET has_restart_channel = false WHERE id = $1")
+        .bind(device_id)
+        .execute(&ctx.db)
+        .await
+        .context("clearing has_restart_channel before restart")?;
+    reset_rescue_interval(&ctx, device_id).await?;
+    wait_for_restart_channel(&ctx, device_id).await?;
+    let boot_before = device_boot(&ctx, device_id).await?;
+
+    // Completing well inside WAKE_REBOOT_TIMEOUT proves smithd woke smith-rescue via SIGUSR1.
+    reboot_and_verify(&ctx, device_id, &boot_before, WAKE_REBOOT_TIMEOUT).await
+}
+
+#[tokio::test]
+#[ignore = "requires running compose stack; use make test.e2e"]
+async fn a_restart_reboots_a_device_whose_smithd_is_frozen() -> Result<()> {
+    let ctx = Ctx::connect().await?;
+    wait_for_api(&ctx).await?;
+    seed_minimum(&ctx).await?;
+    let device_id = ensure_device_online(&ctx).await?;
+
+    if !has_restart_channel(&ctx).await? {
+        return skip("the api under test has no restart channel");
+    }
+    if !has_smith_rescue(&ctx, device_id).await? {
+        return skip("the device under test has no smith-rescue");
+    }
+    wait_for_restart_channel(&ctx, device_id).await?;
+
+    // Shorten the background timer so the frozen-smithd fallback does not wait
+    // out the 30-minute production interval during e2e.
+    let set_interval = enqueue(
+        &ctx,
+        device_id,
+        r#"{"FreeForm":{"cmd":"touch /etc/smith/environment && sed -i '/^SMITH_RESCUE_POLL_INTERVAL_SECS=/d' /etc/smith/environment && echo SMITH_RESCUE_POLL_INTERVAL_SECS=15 >> /etc/smith/environment && systemctl restart smith-rescue"}}"#,
+    )
+    .await?;
+    let (_, status) = wait_for_response(&ctx, set_interval).await?;
+    ensure!(status == 0, "configuring smith-rescue poll interval failed");
+
+    let boot_before = device_boot(&ctx, device_id).await?;
+
+    // SIGSTOP leaves smithd running but stuck: no poll loop, no executor.
+    enqueue(
+        &ctx,
+        device_id,
+        r#"{"FreeForm":{"cmd":"kill -STOP $(systemctl show --property=MainPID --value smithd)"}}"#,
+    )
+    .await?;
+    let result = async {
+        wait_until("smithd to stop polling /home", REBOOT_TIMEOUT, || async {
+            let stale: bool = sqlx::query_scalar(
+                "SELECT last_ping < now() - make_interval(secs => $2) FROM device WHERE id = $1",
+            )
+            .bind(device_id)
+            .bind(FROZEN_AFTER.as_secs_f64())
+            .fetch_one(&ctx.db)
+            .await
+            .context("reading last_ping")?;
+            Ok(stale.then_some(()))
+        })
+        .await?;
+
+        reboot_and_verify(&ctx, device_id, &boot_before, REBOOT_TIMEOUT).await
+    }
+    .await;
+
+    // Restore the default environment when smithd is reachable (skip if the
+    // reboot failed and smithd is still SIGSTOPped, to avoid a 90 s hang).
+    let smithd_online: bool = sqlx::query_scalar(
+        "SELECT COALESCE(last_ping > now() - interval '30 seconds', false) FROM device WHERE id = $1",
+    )
+    .bind(device_id)
+    .fetch_one(&ctx.db)
+    .await
+    .unwrap_or(false);
+    let cleanup = if result.is_ok() || smithd_online {
+        reset_rescue_interval(&ctx, device_id).await
+    } else {
+        Ok(())
+    };
+    match (result, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), _) => Err(err),
+        (Ok(()), Err(err)) => Err(err),
+    }
 }

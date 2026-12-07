@@ -52,6 +52,41 @@ const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 // A reachable API gets time to recover before reboot escalation starts.
 const TCP_WORKS_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// Tells systemd to send SIGUSR1 to smith-rescue so it polls /smith/restart
+/// immediately instead of waiting for its background timer.
+fn wake_rescue() {
+    tokio::spawn(async {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("systemctl")
+                .kill_on_drop(true)
+                .args([
+                    "kill",
+                    "--signal=SIGUSR1",
+                    "--kill-who=main",
+                    "smith-rescue.service",
+                ])
+                .output(),
+        )
+        .await;
+        match result {
+            Ok(Ok(output)) if output.status.success() => {
+                info!("Woke smith-rescue for a pending Restart");
+            }
+            Ok(Ok(output)) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    "systemctl kill smith-rescue exited with {}: {}",
+                    output.status,
+                    stderr.trim()
+                );
+            }
+            Ok(Err(err)) => warn!("Failed to wake smith-rescue: {err}"),
+            Err(_) => warn!("Timed out waking smith-rescue"),
+        }
+    });
+}
+
 /// Returns an update for the API when the system info changed since the last report.
 async fn refresh_system_info(system_info: &mut SystemInfo) -> Option<SafeCommandResponse> {
     let new_system_info = SystemInfo::new().await;
@@ -301,6 +336,10 @@ impl Postman {
                         }
                     };
                     failed_posts = 0;
+
+                    if response.restart_pending {
+                        wake_rescue();
+                    }
 
                     let target_release_id = response.target_release_id;
                     self.services_to_check = response.services;

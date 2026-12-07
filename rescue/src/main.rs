@@ -1,6 +1,7 @@
 //! smith-rescue: the last way to recover a device that has internet but whose
-//! smithd is stuck. It polls the api's restart channel each minute and reboots
-//! when a Restart command waits for this boot.
+//! smithd is stuck. It polls the api's restart channel on a background timer
+//! (30 minutes by default) and immediately when smithd wakes it with SIGUSR1,
+//! and reboots when a Restart command waits for this boot.
 //!
 //! It is one thread with no async runtime, and each call has a timeout, so a
 //! loop step always ends. It reads smithd's magic.toml but shares nothing else
@@ -9,9 +10,13 @@
 mod reboot;
 
 use anyhow::{Context, Result};
+use nix::poll::{PollFd, PollFlags, PollTimeout};
+use nix::sys::signal::{SigSet, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
 use serde::Deserialize;
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -22,7 +27,16 @@ use tracing::{error, info, warn};
 
 const MAGIC_FILE: &str = "/etc/smith/magic.toml";
 const BOOT_ID_FILE: &str = "/proc/sys/kernel/random/boot_id";
-const POLL_INTERVAL: Duration = Duration::from_secs(60);
+const POLL_INTERVAL_ENV: &str = "SMITH_RESCUE_POLL_INTERVAL_SECS";
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Short retry after boot before the first poll succeeds (for example while
+/// DNS comes up or before smithd writes the device token).
+const BOOT_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+/// Retry interval after a transient poll error once the device has reached the
+/// API at least once.
+const ERROR_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Shorter than the unit's `WatchdogSec`.
 const WATCHDOG_EVERY: Duration = Duration::from_secs(30);
@@ -48,6 +62,134 @@ struct PollResponse {
     target_boot: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollOutcome {
+    Reboot,
+    Idle,
+    Unregistered,
+    Failed,
+}
+
+/// Receives SIGUSR1 wake-ups from smithd without signal handlers or EINTR.
+/// Blocking SIGUSR1 before spawning any helper threads ensures the signal
+/// never terminates the process and is queued until `wait_or_wake` drains it.
+struct WakeSignal {
+    sfd: SignalFd,
+}
+
+impl WakeSignal {
+    fn install() -> Result<Self> {
+        let mut mask = SigSet::empty();
+        mask.add(Signal::SIGUSR1);
+        mask.thread_block().context("blocking SIGUSR1")?;
+        let sfd = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)
+            .context("creating signalfd for SIGUSR1")?;
+        Ok(Self { sfd })
+    }
+
+    /// Waits up to `duration`, feeding the systemd watchdog every
+    /// `WATCHDOG_EVERY`. Returns `true` if woken early by `SIGUSR1`.
+    fn wait_or_wake(&mut self, duration: Duration) -> bool {
+        let deadline = Instant::now() + duration;
+        loop {
+            feed_watchdog();
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let chunk = left.min(WATCHDOG_EVERY);
+            let timeout = PollTimeout::try_from(chunk).unwrap_or(PollTimeout::MAX);
+            let mut fds = [PollFd::new(self.sfd.as_fd(), PollFlags::POLLIN)];
+            match nix::poll::poll(&mut fds, timeout) {
+                Ok(0) => continue,
+                Ok(_) => {
+                    let mut woken = false;
+                    let mut read_err = false;
+                    loop {
+                        match self.sfd.read_signal() {
+                            Ok(Some(_)) => woken = true,
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!("Reading wake signal failed: {err}");
+                                read_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if woken {
+                        return true;
+                    }
+                    // Avoid busy-spinning if poll returned readiness (e.g. POLLERR)
+                    // without delivering a readable signal.
+                    if read_err {
+                        std::thread::sleep(chunk);
+                    }
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => {
+                    warn!("poll on signalfd failed: {err}; falling back to sleep");
+                    std::thread::sleep(chunk);
+                }
+            }
+        }
+    }
+}
+
+fn poll_interval_from_str(raw: Option<&str>) -> Duration {
+    let Some(raw) = raw else {
+        return DEFAULT_POLL_INTERVAL;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(secs) if secs < MIN_POLL_INTERVAL.as_secs() => {
+            warn!(
+                "{POLL_INTERVAL_ENV}={secs} is below minimum {}s; clamping",
+                MIN_POLL_INTERVAL.as_secs()
+            );
+            MIN_POLL_INTERVAL
+        }
+        Ok(secs) if secs > MAX_POLL_INTERVAL.as_secs() => {
+            warn!(
+                "{POLL_INTERVAL_ENV}={secs} exceeds maximum {}s; using default {}s",
+                MAX_POLL_INTERVAL.as_secs(),
+                DEFAULT_POLL_INTERVAL.as_secs()
+            );
+            DEFAULT_POLL_INTERVAL
+        }
+        Ok(secs) => Duration::from_secs(secs),
+        Err(err) => {
+            warn!(
+                "Invalid {POLL_INTERVAL_ENV}={raw:?} ({err}); using default {}s",
+                DEFAULT_POLL_INTERVAL.as_secs()
+            );
+            DEFAULT_POLL_INTERVAL
+        }
+    }
+}
+
+fn poll_interval_from_env() -> Duration {
+    match std::env::var(POLL_INTERVAL_ENV) {
+        Ok(raw) => poll_interval_from_str(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => DEFAULT_POLL_INTERVAL,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            warn!(
+                "{POLL_INTERVAL_ENV} is not valid UTF-8; using default {}s",
+                DEFAULT_POLL_INTERVAL.as_secs()
+            );
+            DEFAULT_POLL_INTERVAL
+        }
+    }
+}
+
+fn next_wait(polled_once: bool, outcome: PollOutcome, poll_interval: Duration) -> Duration {
+    match outcome {
+        PollOutcome::Idle => poll_interval,
+        PollOutcome::Unregistered => BOOT_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Reboot => ERROR_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Failed if !polled_once => BOOT_RETRY_INTERVAL.min(poll_interval),
+        PollOutcome::Failed => ERROR_RETRY_INTERVAL.min(poll_interval),
+    }
+}
+
 fn main() {
     // It takes no arguments. Any argument, such as `--help`, must not start
     // the loop, because the loop can reboot the device.
@@ -62,11 +204,28 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    info!("smith-rescue {} running", env!("CARGO_PKG_VERSION"));
 
+    let poll_interval = poll_interval_from_env();
+    info!(
+        "smith-rescue {} running (poll interval {}s)",
+        env!("CARGO_PKG_VERSION"),
+        poll_interval.as_secs()
+    );
+
+    let mut wake = match WakeSignal::install() {
+        Ok(wake) => Some(wake),
+        Err(err) => {
+            warn!("Could not install SIGUSR1 wake handler ({err:#}); falling back to timer only");
+            None
+        }
+    };
+
+    // Do not pool idle keep-alive sockets across long poll sleeps: the load
+    // balancer or NAT closes them first, making the next poll fail.
     let client = match reqwest::blocking::Client::builder()
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(HTTP_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .build()
     {
         Ok(client) => client,
@@ -78,29 +237,46 @@ fn main() {
     };
 
     let mut device = RealDevice;
+    let mut polled_once = false;
     loop {
         feed_watchdog();
-        match must_reboot(&client) {
-            Ok(true) => {
+        let outcome = match poll_once(&client) {
+            Ok(PollOutcome::Reboot) => {
+                polled_once = true;
                 info!("A Restart waits for this boot; rebooting");
                 reboot::reboot(&mut device);
+                PollOutcome::Reboot
             }
-            Ok(false) => {}
-            Err(err) => warn!("Restart poll failed: {err:#}"),
+            Ok(PollOutcome::Idle) => {
+                polled_once = true;
+                PollOutcome::Idle
+            }
+            Ok(other) => other,
+            Err(err) => {
+                warn!("Restart poll failed: {err:#}");
+                PollOutcome::Failed
+            }
+        };
+        let wait = next_wait(polled_once, outcome, poll_interval);
+        if let Some(wake) = wake.as_mut() {
+            if wake.wait_or_wake(wait) {
+                info!("Woken by SIGUSR1; polling now");
+            }
+        } else {
+            reboot::Device::wait(&mut device, wait);
         }
-        reboot::Device::wait(&mut device, POLL_INTERVAL);
     }
 }
 
-/// Polls the restart channel. True when the api asks to end this boot.
-fn must_reboot(client: &reqwest::blocking::Client) -> Result<bool> {
+/// Polls the restart channel once.
+fn poll_once(client: &reqwest::blocking::Client) -> Result<PollOutcome> {
     let boot_id = read_boot_id()?;
     let magic =
         std::fs::read_to_string(MAGIC_FILE).with_context(|| format!("reading {MAGIC_FILE}"))?;
     let (server, token) = parse_magic(&magic)?;
     let Some(token) = token else {
         // smithd has not registered the device yet.
-        return Ok(false);
+        return Ok(PollOutcome::Unregistered);
     };
 
     let response = client
@@ -113,7 +289,11 @@ fn must_reboot(client: &reqwest::blocking::Client) -> Result<bool> {
         .context("the api refused the poll")?
         .json::<PollResponse>()
         .context("reading the answer")?;
-    Ok(is_this_boot(response.target_boot.as_deref(), &boot_id))
+    if is_this_boot(response.target_boot.as_deref(), &boot_id) {
+        Ok(PollOutcome::Reboot)
+    } else {
+        Ok(PollOutcome::Idle)
+    }
 }
 
 fn read_boot_id() -> Result<String> {
@@ -494,6 +674,80 @@ mod tests {
         );
         assert!(guard.0.is_empty());
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn poll_interval_defaults_clamps_and_parses() {
+        assert_eq!(poll_interval_from_str(None), DEFAULT_POLL_INTERVAL);
+        assert_eq!(poll_interval_from_str(Some("15")), Duration::from_secs(15));
+        assert_eq!(
+            poll_interval_from_str(Some(" 120 ")),
+            Duration::from_secs(120)
+        );
+        assert_eq!(poll_interval_from_str(Some("1")), MIN_POLL_INTERVAL);
+        assert_eq!(
+            poll_interval_from_str(Some(&u64::MAX.to_string())),
+            DEFAULT_POLL_INTERVAL
+        );
+        assert_eq!(poll_interval_from_str(Some("abc")), DEFAULT_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn next_wait_retries_fast_on_boot_and_sleeps_long_when_idle() {
+        let long = Duration::from_secs(1800);
+        assert_eq!(
+            next_wait(false, PollOutcome::Failed, long),
+            BOOT_RETRY_INTERVAL
+        );
+        assert_eq!(
+            next_wait(false, PollOutcome::Unregistered, long),
+            BOOT_RETRY_INTERVAL
+        );
+        assert_eq!(next_wait(true, PollOutcome::Idle, long), long);
+        assert_eq!(
+            next_wait(true, PollOutcome::Failed, long),
+            ERROR_RETRY_INTERVAL
+        );
+        assert_eq!(
+            next_wait(true, PollOutcome::Reboot, long),
+            ERROR_RETRY_INTERVAL
+        );
+
+        let short = Duration::from_secs(5);
+        assert_eq!(next_wait(false, PollOutcome::Failed, short), short);
+        assert_eq!(next_wait(true, PollOutcome::Failed, short), short);
+    }
+
+    #[test]
+    fn sigusr1_wakes_sleep_immediately_and_when_queued_before_wait() -> Result<()> {
+        let mut wake = WakeSignal::install()?;
+
+        // Queued before wait_or_wake is called: must wake immediately.
+        nix::sys::signal::raise(Signal::SIGUSR1)?;
+        let start = Instant::now();
+        assert!(wake.wait_or_wake(Duration::from_secs(10)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Delivered while wait_or_wake is sleeping: must interrupt early.
+        // Target this thread so cargo's other test threads (which do not block
+        // SIGUSR1) are not killed by a process-wide signal.
+        let tid = nix::sys::pthread::pthread_self();
+        let sender = std::thread::spawn(move || -> Result<()> {
+            std::thread::sleep(Duration::from_millis(50));
+            nix::sys::pthread::pthread_kill(tid, Signal::SIGUSR1).context("sending SIGUSR1")?;
+            Ok(())
+        });
+        let start = Instant::now();
+        assert!(wake.wait_or_wake(Duration::from_secs(10)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        match sender.join() {
+            Ok(res) => res?,
+            Err(err) => anyhow::bail!("sender thread panicked: {err:?}"),
+        }
+
+        // Timeout without signal returns false.
+        assert!(!wake.wait_or_wake(Duration::from_millis(40)));
         Ok(())
     }
 }

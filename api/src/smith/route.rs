@@ -233,21 +233,24 @@ pub async fn home(
         Vec::new()
     };
 
+    let fetched = crate::home::get_commands(device.id, &device.serial_number, &state.pg_pool)
+        .await
+        .inspect_err(|err| {
+            error!(
+                device_id = device.id,
+                "Error fetching commands for device: {err:?}"
+            );
+        })
+        .unwrap_or_default();
+
     let response = HomePostResponse {
         timestamp: SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default(),
-        commands: crate::home::get_commands(device.id, &device.serial_number, &state.pg_pool)
-            .await
-            .inspect_err(|err| {
-                error!(
-                    device_id = device.id,
-                    "Error fetching commands for device: {err:?}"
-                );
-            })
-            .unwrap_or_default(),
+        commands: fetched.commands,
         target_release_id,
         services,
+        restart_pending: fetched.restart_pending,
     };
 
     let known_release_id = poll_state.release_id;
