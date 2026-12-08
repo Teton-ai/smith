@@ -252,6 +252,30 @@ pub fn is_v2() -> bool {
     })
 }
 
+// set by the running kernel, so an image file or a container can't fake it
+const DT_COMPATIBLE: &str = "/proc/device-tree/compatible";
+
+static IS_JETSON: OnceLock<bool> = OnceLock::new();
+
+// v1 and v2. false on x86 dev machines and ci, they have no device tree
+pub fn is_jetson() -> bool {
+    *IS_JETSON.get_or_init(|| match std::fs::read(DT_COMPATIBLE) {
+        Ok(compatible) => is_tegra(&compatible),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            error!("Failed to read {DT_COMPATIBLE}, assuming not a jetson: {err}");
+            false
+        }
+    })
+}
+
+/// `compatible` is nul-separated, the soc entry is e.g. `nvidia,tegra234`
+fn is_tegra(compatible: &[u8]) -> bool {
+    compatible
+        .split(|&b| b == 0)
+        .any(|entry| entry.starts_with(b"nvidia,tegra"))
+}
+
 static DUMMY_SERIAL_NUMBER: OnceLock<String> = OnceLock::new();
 
 fn get_dummy_serial_number() -> String {
@@ -749,5 +773,19 @@ eth0\t00000000\t0300000A\t0003\t0\t0\t200\t00000000
             write_fact(dir.path(), &format!("fact-{i}"), b"x", 0o644);
         }
         assert_eq!(read_facts_in(dir.path()).await.len(), MAX_FACTS);
+    }
+
+    #[test]
+    fn v1_orin_nano_is_tegra() {
+        // verbatim from v1-jp6-tester-1
+        let compatible =
+            b"nvidia,p3768-0000+p3767-0003-super\0nvidia,p3767-0003\0nvidia,tegra234\0";
+        assert!(is_tegra(compatible));
+    }
+
+    #[test]
+    fn other_arm_boards_are_not_tegra() {
+        assert!(!is_tegra(b"raspberrypi,4-model-b\0brcm,bcm2711\0"));
+        assert!(!is_tegra(b""));
     }
 }

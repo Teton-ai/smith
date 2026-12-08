@@ -20,8 +20,8 @@ pub async fn run() {
         error!("Failed to disable SSH password auth: {err:#}");
     }
 
-    if !crate::utils::system::is_v2() {
-        info!("Not v2 hardware, leaving console logins open");
+    if !crate::utils::system::is_jetson() {
+        info!("Not a jetson, leaving console logins open");
     } else if let Err(err) = console::close_console_logins().await {
         error!("Failed to close console logins: {err:#}");
     }

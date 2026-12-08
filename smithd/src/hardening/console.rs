@@ -67,7 +67,7 @@ pub(super) async fn close_console_logins() -> Result<()> {
     Ok(())
 }
 
-/// no hardware check, so an unenforced v1 reports false
+/// no hardware check, so a non-jetson reports false
 pub(super) async fn is_closed() -> Result<bool> {
     let mut open = Vec::new();
 
