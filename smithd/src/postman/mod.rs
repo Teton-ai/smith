@@ -153,14 +153,14 @@ fn backoff(failed_posts: u32, retry_after: Option<Duration>, jitter: f64) -> Dur
     wait.max(retry_after.unwrap_or_default().min(BACKOFF_CAP))
 }
 
-/// When to post instead of at `deadline`, after Wi-Fi came back.
+/// Post time to use after a Wi-Fi reconnect, or `None` to keep `deadline`.
 fn early_retry(
     deadline: time::Instant,
     now: time::Instant,
     unanswered: bool,
     jitter: f64,
 ) -> Option<time::Instant> {
-    // An answer from the api, even an error, may carry a Retry-After to honour.
+    // Only an unanswered post may jump ahead: an api answer, even an error, may carry a Retry-After.
     let at = now + BACKOFF_BASE.mul_f64(jitter);
     (unanswered && at < deadline).then_some(at)
 }
@@ -743,29 +743,31 @@ mod tests {
         }
     }
 
-    fn retry_in_5_min(unanswered: bool) -> (time::Instant, Option<time::Instant>) {
+    fn early_retry_before(
+        wait_secs: u64,
+        unanswered: bool,
+    ) -> (time::Instant, Option<time::Instant>) {
         let now = time::Instant::now();
-        let deadline = now + Duration::from_secs(300);
+        let deadline = now + Duration::from_secs(wait_secs);
         (now, early_retry(deadline, now, unanswered, 0.5))
     }
 
     #[test]
     fn a_reconnect_pulls_an_unanswered_post_closer() {
-        let (now, at) = retry_in_5_min(true);
+        let (now, at) = early_retry_before(300, true);
         assert_eq!(at, Some(now + Duration::from_secs(10)));
     }
 
     #[test]
     fn a_reconnect_leaves_the_wait_after_an_api_answer() {
-        let (_, at) = retry_in_5_min(false);
+        let (_, at) = early_retry_before(300, false);
         assert_eq!(at, None);
     }
 
     #[test]
     fn a_reconnect_never_delays_a_post_already_due_as_soon() {
-        let now = time::Instant::now();
-        let deadline = now + Duration::from_secs(10);
-        assert_eq!(early_retry(deadline, now, true, 0.5), None);
+        let (_, at) = early_retry_before(10, true);
+        assert_eq!(at, None);
     }
 
     #[cfg(target_os = "linux")]
