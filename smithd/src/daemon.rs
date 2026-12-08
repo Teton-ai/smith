@@ -94,6 +94,9 @@ pub async fn run() {
     let auditor = AuditorHandle::new(shutdown.signals(), commander.clone());
     auditor.run_audit().await;
 
+    // The NM watcher owns the sender, but is created after the postman.
+    let (reconnected_tx, reconnected) = watch::channel(());
+
     let postman = PostmanHandle::new(
         shutdown.signals(),
         police.clone(),
@@ -102,6 +105,7 @@ pub async fn run() {
         session.clone(),
         link_delay_tx,
         downloader.downloading(),
+        reconnected,
     );
 
     // Follows the postman's polls to revert an apply that lost the api.
@@ -120,6 +124,7 @@ pub async fn run() {
         commander.clone(),
         settings.clone(),
         link_health.device_events(),
+        reconnected_tx,
     );
 
     let _control = ControlHandle::new(
