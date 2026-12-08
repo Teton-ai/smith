@@ -641,10 +641,10 @@ pub struct PostmanHandle {
     _sender: mpsc::Sender<PostmanMessage>,
     last_poll: LastPoll,
     link_up: LinkUp,
+    reconnected: watch::Sender<()>,
 }
 
 impl PostmanHandle {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shutdown: ShutdownSignals,
         police: PoliceHandle,
@@ -653,11 +653,11 @@ impl PostmanHandle {
         session: SessionHandle,
         link_delay: watch::Sender<Option<LinkDelay>>,
         downloading: watch::Receiver<bool>,
-        reconnected: watch::Receiver<()>,
     ) -> Self {
         let (_sender, receiver) = mpsc::channel(8);
         let (poll_sender, last_poll) = watch::channel(None);
         let (link_sender, link_up) = watch::channel(false);
+        let (reconnected, reconnects) = watch::channel(());
         let mut actor = Postman::new(
             shutdown,
             police,
@@ -670,7 +670,7 @@ impl PostmanHandle {
                 link_up: link_sender,
                 link_delay,
                 downloading,
-                reconnected,
+                reconnected: reconnects,
             },
         );
         tokio::spawn(async move { actor.run().await });
@@ -679,12 +679,18 @@ impl PostmanHandle {
             _sender,
             last_poll,
             link_up,
+            reconnected,
         }
     }
 
     /// Follows the time the api last answered a home poll.
     pub fn last_poll(&self) -> LastPoll {
         self.last_poll.clone()
+    }
+
+    /// Where to signal that Wi-Fi reconnected.
+    pub fn reconnected(&self) -> watch::Sender<()> {
+        self.reconnected.clone()
     }
 
     /// Follows the current link status decided by `ping_home`
