@@ -1,11 +1,11 @@
 use crate::commander::{CommanderHandle, network};
-use crate::link_health::DeviceStateEvent;
+use crate::link_health::{DeviceStateEvent, NM_DEVICE_STATE_ACTIVATED};
 use crate::settings::SettingsHandle;
 use crate::settings::driver::{SYS_CLASS_NET, wifi_interface};
 use crate::shutdown::ShutdownSignals;
 use futures::StreamExt;
 use std::path::Path;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Duration, Instant, sleep, sleep_until};
 use tracing::{debug, info, warn};
 use zbus::Connection;
@@ -80,9 +80,10 @@ impl NMWatcherHandle {
         commander: CommanderHandle,
         settings: SettingsHandle,
         device_events: mpsc::Sender<DeviceStateEvent>,
+        reconnected: watch::Sender<()>,
     ) -> Self {
         tokio::spawn(async move {
-            run(shutdown, commander, settings, device_events).await;
+            run(shutdown, commander, settings, device_events, reconnected).await;
         });
         Self
     }
@@ -93,6 +94,7 @@ async fn run(
     commander: CommanderHandle,
     settings: SettingsHandle,
     device_events: mpsc::Sender<DeviceStateEvent>,
+    reconnected: watch::Sender<()>,
 ) {
     let mut backoff = RETRY_INITIAL;
 
@@ -243,6 +245,9 @@ async fn run(
                                 seeded: false,
                             };
                             forward(&device_events, event);
+                            if event.new == NM_DEVICE_STATE_ACTIVATED {
+                                reconnected.send_replace(());
+                            }
                         }
                         Err(e) => warn!("Failed to parse Device StateChanged args: {e}"),
                     },

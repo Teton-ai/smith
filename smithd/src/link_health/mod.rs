@@ -15,6 +15,8 @@
 mod detect;
 mod escalate;
 
+pub(crate) use detect::NM_DEVICE_STATE_ACTIVATED;
+
 use crate::commander::network::{associated_bssid, execute_nmcli_command};
 use crate::police::PoliceHandle;
 use crate::settings::driver::{

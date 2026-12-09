@@ -120,6 +120,7 @@ pub async fn run() {
         commander.clone(),
         settings.clone(),
         link_health.device_events(),
+        postman.reconnected(),
     );
 
     let _control = ControlHandle::new(

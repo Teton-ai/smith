@@ -153,6 +153,18 @@ fn backoff(failed_posts: u32, retry_after: Option<Duration>, jitter: f64) -> Dur
     wait.max(retry_after.unwrap_or_default().min(BACKOFF_CAP))
 }
 
+/// Post time to use after a Wi-Fi reconnect, or `None` to keep `deadline`.
+fn early_retry(
+    deadline: time::Instant,
+    now: time::Instant,
+    unanswered: bool,
+    jitter: f64,
+) -> Option<time::Instant> {
+    // Only an unanswered post may jump ahead: an api answer, even an error, may carry a Retry-After.
+    let at = now + BACKOFF_BASE.mul_f64(jitter);
+    (unanswered && at < deadline).then_some(at)
+}
+
 pub(crate) async fn can_connect_to_api(hostname: &str) -> bool {
     let Ok(url) = url::Url::parse(hostname) else {
         return false;
@@ -192,6 +204,7 @@ struct Postman {
     link_delay: watch::Sender<Option<LinkDelay>>,
     downloading: watch::Receiver<bool>,
     link_up: watch::Sender<bool>,
+    reconnected: watch::Receiver<()>,
 }
 
 /// The watch ends the postman shares with the rest of the daemon.
@@ -200,6 +213,7 @@ struct Watches {
     link_up: watch::Sender<bool>,
     link_delay: watch::Sender<Option<LinkDelay>>,
     downloading: watch::Receiver<bool>,
+    reconnected: watch::Receiver<()>,
 }
 
 #[derive(Debug)]
@@ -236,6 +250,7 @@ impl Postman {
             link_delay: watches.link_delay,
             downloading: watches.downloading,
             link_up: watches.link_up,
+            reconnected: watches.reconnected,
         }
     }
 
@@ -377,6 +392,17 @@ impl Postman {
                         && soon < keep_alive.deadline()
                     {
                         keep_alive.as_mut().reset(soon);
+                    }
+                }
+                Ok(()) = self.reconnected.changed() => {
+                    if let Some(at) = early_retry(
+                        keep_alive.deadline(),
+                        time::Instant::now(),
+                        self.failing_since.is_some(),
+                        rand::random(),
+                    ) {
+                        info!("Wi-Fi reconnected, retrying the api early");
+                        keep_alive.as_mut().reset(at);
                     }
                 }
                 _ = update_interval.tick() => {
@@ -615,6 +641,7 @@ pub struct PostmanHandle {
     _sender: mpsc::Sender<PostmanMessage>,
     last_poll: LastPoll,
     link_up: LinkUp,
+    reconnected: watch::Sender<()>,
 }
 
 impl PostmanHandle {
@@ -630,6 +657,7 @@ impl PostmanHandle {
         let (_sender, receiver) = mpsc::channel(8);
         let (poll_sender, last_poll) = watch::channel(None);
         let (link_sender, link_up) = watch::channel(false);
+        let (reconnected, reconnects) = watch::channel(());
         let mut actor = Postman::new(
             shutdown,
             police,
@@ -642,6 +670,7 @@ impl PostmanHandle {
                 link_up: link_sender,
                 link_delay,
                 downloading,
+                reconnected: reconnects,
             },
         );
         tokio::spawn(async move { actor.run().await });
@@ -650,12 +679,18 @@ impl PostmanHandle {
             _sender,
             last_poll,
             link_up,
+            reconnected,
         }
     }
 
     /// Follows the time the api last answered a home poll.
     pub fn last_poll(&self) -> LastPoll {
         self.last_poll.clone()
+    }
+
+    /// Where to signal that Wi-Fi reconnected.
+    pub fn reconnected(&self) -> watch::Sender<()> {
+        self.reconnected.clone()
     }
 
     /// Follows the current link status decided by `ping_home`
@@ -712,6 +747,33 @@ mod tests {
             let got = backoff(failed_posts, retry_after, jitter);
             assert_eq!(got, want, "{name}");
         }
+    }
+
+    fn early_retry_before(
+        wait_secs: u64,
+        unanswered: bool,
+    ) -> (time::Instant, Option<time::Instant>) {
+        let now = time::Instant::now();
+        let deadline = now + Duration::from_secs(wait_secs);
+        (now, early_retry(deadline, now, unanswered, 0.5))
+    }
+
+    #[test]
+    fn a_reconnect_pulls_an_unanswered_post_closer() {
+        let (now, at) = early_retry_before(300, true);
+        assert_eq!(at, Some(now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_reconnect_leaves_the_wait_after_an_api_answer() {
+        let (_, at) = early_retry_before(300, false);
+        assert_eq!(at, None);
+    }
+
+    #[test]
+    fn a_reconnect_never_delays_a_post_already_due_as_soon() {
+        let (_, at) = early_retry_before(10, true);
+        assert_eq!(at, None);
     }
 
     #[cfg(target_os = "linux")]
