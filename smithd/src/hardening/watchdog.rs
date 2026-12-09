@@ -27,7 +27,9 @@ pub(super) async fn set_reboot_watchdog() -> Result<()> {
             .with_context(|| format!("creating {}", dir.display()))?;
     }
 
-    if write_if_different(path, BODY, 0o644).await? {
+    // a file that matches doesn't mean it's applied, an earlier reload may have failed
+    let wrote = write_if_different(path, BODY, 0o644).await?;
+    if wrote || live_value().await? != EXPECTED {
         systemctl(&["daemon-reload"]).await?;
     }
 
