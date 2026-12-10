@@ -413,8 +413,105 @@ fn parse_max_concurrent_uploads(value: Option<&str>) -> anyhow::Result<usize> {
 
 #[cfg(test)]
 mod upload_limit_tests {
-    use super::{parse_device_upload_cdn_url, parse_max_concurrent_uploads};
+    use super::{parse_device_upload_cdn_url, parse_max_concurrent_uploads, parse_upload_regions};
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn upload_regions_boot_checks() {
+        struct Case {
+            name: &'static str,
+            value: Option<String>,
+            ok: bool,
+        }
+        let region = |aws: &str, assets: &str, sensitive: &str, prefix: &str| {
+            format!(
+                r#"{{"aws_region":"{aws}","assets_bucket":"{assets}","sensitive_bucket":{sensitive},"cdn_prefix":"{prefix}"}}"#
+            )
+        };
+        let us = |entry: String| Some(format!(r#"{{"us":{entry}}}"#));
+        let two =
+            |first: String, second: String| Some(format!(r#"{{"us":{first},"ca":{second}}}"#));
+        let cases = [
+            Case {
+                name: "absent",
+                value: None,
+                ok: true,
+            },
+            Case {
+                name: "empty object",
+                value: Some("{}".into()),
+                ok: true,
+            },
+            Case {
+                name: "us, sensitive null",
+                value: us(region("us-east-2", "us-a", "null", "us-east-2")),
+                ok: true,
+            },
+            Case {
+                name: "us with sensitive",
+                value: us(region("us-east-2", "us-a", r#""us-s""#, "us-east-2")),
+                ok: true,
+            },
+            Case {
+                name: "unknown aws_region",
+                value: us(region("mars-1", "us-a", "null", "us-east-2")),
+                ok: false,
+            },
+            Case {
+                name: "empty cdn_prefix",
+                value: us(region("us-east-2", "us-a", "null", "")),
+                ok: false,
+            },
+            Case {
+                name: "cdn_prefix with slash",
+                value: us(region("us-east-2", "us-a", "null", "a/b")),
+                ok: false,
+            },
+            Case {
+                name: "empty assets_bucket",
+                value: us(region("us-east-2", "", "null", "us-east-2")),
+                ok: false,
+            },
+            Case {
+                name: "empty sensitive_bucket",
+                value: us(region("us-east-2", "us-a", r#""""#, "us-east-2")),
+                ok: false,
+            },
+            Case {
+                name: "reserved eu bucket",
+                value: us(region("us-east-2", "eu-assets", "null", "us-east-2")),
+                ok: false,
+            },
+            Case {
+                name: "reserved packages bucket",
+                value: us(region("us-east-2", "packages", "null", "us-east-2")),
+                ok: false,
+            },
+            Case {
+                name: "bucket in two regions",
+                value: two(
+                    region("us-east-2", "shared", "null", "us"),
+                    region("ca-central-1", "shared", "null", "ca"),
+                ),
+                ok: false,
+            },
+            Case {
+                name: "cdn_prefix in two regions",
+                value: two(
+                    region("us-east-2", "us-a", "null", "same"),
+                    region("ca-central-1", "ca-a", "null", "same"),
+                ),
+                ok: false,
+            },
+        ];
+        for case in cases {
+            let parsed = parse_upload_regions(
+                case.value.as_deref(),
+                ["packages", "eu-assets", "eu-sensitive"],
+            );
+            assert_eq!(parsed.is_ok(), case.ok, "{}", case.name);
+        }
+    }
 
     #[test]
     fn device_upload_cdn_url_is_an_http_url_or_absent() {
