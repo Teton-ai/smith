@@ -448,7 +448,7 @@ fn uploads_busy() -> Response {
         (status = 200, description = "File uploaded successfully", body = UploadResult),
         (status = 400, description = "Bad request"),
         (status = 500, description = "Internal server error"),
-        (status = 503, description = "Too many uploads in progress, retry after the Retry-After delay")
+        (status = 503, description = "Too many uploads in progress or database busy, retry after the Retry-After delay. Empty body")
   ),
   security(
         ("device_token" = [])
@@ -465,11 +465,9 @@ pub async fn upload_file(
         return Err(uploads_busy().into());
     };
 
-    let bucket_name = if params.sensitive {
-        &state.config.data_engine_bucket_name
-    } else {
-        &state.config.assets_bucket_name
-    };
+    let bucket_name = super::uploads::upload_bucket(&state, device.id, params.sensitive)
+        .await
+        .map_err(super::uploads::UploadError::into_empty_response)?;
 
     let mut file_name = String::new();
     if let Some(prefix) = path {

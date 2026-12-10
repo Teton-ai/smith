@@ -7,9 +7,12 @@ use s3::utils::read_chunk_async;
 use s3::{Bucket, Region};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use tracing::{error, warn};
+
+use crate::config::UploadRegion;
 
 const CREDENTIAL_REFRESH_MARGIN_SECS: i64 = 5 * 60;
 const CREDENTIAL_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
@@ -67,6 +70,27 @@ struct ListedUploadPart {
 
 pub struct Storage;
 
+static UPLOAD_REGIONS: OnceLock<&'static HashMap<String, UploadRegion>> = OnceLock::new();
+
+/// The bucket's AWS region: its upload region, else the process region.
+fn signing_region_name(bucket_name: &str) -> anyhow::Result<String> {
+    let region = UPLOAD_REGIONS
+        .get()
+        .and_then(|regions| crate::config::regional_bucket(regions, bucket_name));
+    match region {
+        Some(region) => Ok(region.aws_region.clone()),
+        None => Ok(std::env::var("AWS_REGION")?),
+    }
+}
+
+/// A local S3 endpoint serves every bucket, so it ignores the bucket's region.
+fn bucket_region(bucket_name: &str) -> anyhow::Result<Region> {
+    if std::env::var("AWS_ENDPOINT").is_ok() {
+        return Ok(Region::from_default_env()?);
+    }
+    Ok(signing_region_name(bucket_name)?.parse()?)
+}
+
 /// Records in-flight, outcome and size for one upload; Drop covers every exit path.
 /// `result` is "client" while waiting on the request body, "error" while waiting on S3.
 pub struct UploadMetrics {
@@ -95,6 +119,15 @@ impl Drop for UploadMetrics {
 }
 
 impl Storage {
+    /// Signs requests to regional buckets with their own region.
+    pub fn set_upload_regions(
+        regions: &'static HashMap<String, UploadRegion>,
+    ) -> anyhow::Result<()> {
+        UPLOAD_REGIONS
+            .set(regions)
+            .map_err(|_| anyhow::anyhow!("Upload regions are already set."))
+    }
+
     pub async fn save_to_s3(
         bucket_name: &str,
         path: Option<&str>,
@@ -312,7 +345,7 @@ impl Storage {
     /// Reuses one shared HTTPS client pool and cached AWS credentials so S3 calls
     /// do not rebuild TLS contexts or block Tokio on ECS metadata lookups.
     pub(crate) async fn bucket(bucket_name: &str) -> anyhow::Result<Box<Bucket>> {
-        let region = Region::from_default_env()?;
+        let region = bucket_region(bucket_name)?;
         Self::bucket_in_region(bucket_name, region).await
     }
 
@@ -435,7 +468,7 @@ impl Storage {
         let min_remaining = i64::from(expiry_secs)
             .saturating_add(60)
             .max(CREDENTIAL_REFRESH_MARGIN_SECS);
-        let region = Region::from_default_env()?;
+        let region = bucket_region(bucket_name)?;
         let bucket = Self::bucket_with_min_remaining(bucket_name, region, min_remaining).await?;
         let parts: Vec<(i32, Option<u64>)> = part_numbers.iter().map(|n| (*n, None)).collect();
         Self::presign_parts(&bucket, object_key, upload_id, &parts, expiry_secs).await
@@ -456,7 +489,7 @@ impl Storage {
     ) -> anyhow::Result<Vec<(i32, String)>> {
         let region = match std::env::var("AWS_ENDPOINT") {
             Ok(_) => Region::from_default_env()?,
-            Err(_) => regional(std::env::var("AWS_REGION")?),
+            Err(_) => regional(signing_region_name(bucket_name)?),
         };
         let min_remaining = i64::from(expiry_secs)
             .saturating_add(60)
@@ -1432,6 +1465,19 @@ mod tests {
         server.abort();
         assert!(result.is_err());
         assert!(seen.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn regional_bucket_signs_with_its_own_region() -> anyhow::Result<()> {
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","cdn_prefix":"us-east-2"}}"#;
+        let regions: HashMap<_, _> = serde_json::from_str(regions)?;
+        let found = crate::config::regional_bucket(&regions, "us-assets");
+        assert_eq!(
+            found.map(|region| region.aws_region.as_str()),
+            Some("us-east-2")
+        );
+        assert!(crate::config::regional_bucket(&regions, "eu-assets").is_none());
         Ok(())
     }
 

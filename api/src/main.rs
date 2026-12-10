@@ -139,6 +139,7 @@ impl State {
             max_concurrent_uploads: 4,
             device_upload_cdn_url: None,
             upload_token_key: upload_token::UploadTokenKey::new(&"test-key".repeat(8))?,
+            upload_regions: HashMap::new(),
         };
         configure(&mut config);
         Ok(Self {
@@ -193,6 +194,8 @@ fn main() {
     let config: &'static Config = Box::leak(Box::new(
         Config::new().expect("error: failed to construct config"),
     ));
+    storage::Storage::set_upload_regions(&config.upload_regions)
+        .expect("error: upload regions are set once at startup");
 
     let _sentry_guard = Sentry::init(config);
 

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT dl.value FROM device_label dl\n            JOIN label l ON l.id = dl.label_id\n            WHERE dl.device_id = $1 AND l.name = 'data_region'\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "value",
+        "type_info": "Varchar"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4ea7d3d667bae9bf030d59d621e1f4725bd4e5dd3499d676930a339ead9ee58e"
+}
