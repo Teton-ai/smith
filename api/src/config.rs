@@ -280,6 +280,41 @@ pub struct Config {
     /// send parts through the API.
     pub device_upload_cdn_url: Option<String>,
     pub upload_token_key: crate::upload_token::UploadTokenKey,
+    /// Upload buckets per device `data_region` label. Labels not listed here
+    /// upload to the EU buckets above.
+    pub upload_regions: HashMap<String, UploadRegion>,
+}
+
+/// Buckets of one data region, from the `UPLOAD_REGIONS` JSON.
+#[derive(Debug, serde::Deserialize)]
+pub struct UploadRegion {
+    pub aws_region: String,
+    pub assets_bucket: String,
+    /// Without it, sensitive uploads from the region are refused.
+    pub sensitive_bucket: Option<String>,
+    /// CDN path segment before `assets` or `sensitive`.
+    pub cdn_prefix: String,
+}
+
+/// The AWS region of a regional bucket, or `None` for a bucket in no region.
+pub fn bucket_aws_region<'regions>(
+    regions: &'regions HashMap<String, UploadRegion>,
+    bucket: &str,
+) -> Option<&'regions str> {
+    regions
+        .values()
+        .find(|region| {
+            region.assets_bucket == bucket || region.sensitive_bucket.as_deref() == Some(bucket)
+        })
+        .map(|region| region.aws_region.as_str())
+}
+
+/// An absent or empty value means no regions, so every upload goes to EU.
+fn parse_upload_regions(value: Option<&str>) -> anyhow::Result<HashMap<String, UploadRegion>> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(HashMap::new()),
+        Some(json) => serde_json::from_str(json).context("UPLOAD_REGIONS is not valid JSON."),
+    }
 }
 
 /// Builds the M2M-sub -> holder map from one env var per known holder. Missing
@@ -451,6 +486,7 @@ impl Config {
             device_upload_cdn_url: parse_device_upload_cdn_url(
                 env::var("DEVICE_UPLOAD_CDN_URL").ok().as_deref(),
             )?,
+            upload_regions: parse_upload_regions(env::var("UPLOAD_REGIONS").ok().as_deref())?,
         })
     }
 }

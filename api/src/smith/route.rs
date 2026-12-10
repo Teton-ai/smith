@@ -465,11 +465,7 @@ pub async fn upload_file(
         return Err(uploads_busy().into());
     };
 
-    let bucket_name = if params.sensitive {
-        &state.config.data_engine_bucket_name
-    } else {
-        &state.config.assets_bucket_name
-    };
+    let bucket_name = super::uploads::upload_bucket(&state, device.id, params.sensitive).await?;
 
     let mut file_name = String::new();
     if let Some(prefix) = path {

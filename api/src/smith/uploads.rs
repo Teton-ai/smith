@@ -1,5 +1,6 @@
 use crate::{
     State,
+    config::Config,
     handlers::AuthedDevice,
     storage::{Storage, UploadPart},
     upload_token::{TokenError, UploadClaims},
@@ -245,7 +246,7 @@ async fn part_urls(state: &State, claims: &UploadClaims, parts: &[i32]) -> Vec<P
     if parts.is_empty() {
         return vec![];
     }
-    let prefix = bucket_label(state, claims);
+    let prefix = bucket_label(state.config, &claims.bucket);
     let parts: Result<Vec<(i32, u64)>, _> = parts
         .iter()
         .map(|number| {
@@ -268,7 +269,7 @@ async fn part_urls(state: &State, claims: &UploadClaims, parts: &[i32]) -> Vec<P
             .map(|(part_number, url)| {
                 Ok(PartUrl {
                     part_number,
-                    url: cdn_url(cdn, prefix, &url)?,
+                    url: cdn_url(cdn, &prefix, &url)?,
                 })
             })
             .collect()
@@ -285,13 +286,73 @@ async fn part_urls(state: &State, claims: &UploadClaims, parts: &[i32]) -> Vec<P
     }
 }
 
-/// `sensitive` for the data engine bucket, `assets` for the other bucket. It is
-/// the CDN path prefix and the counter label.
-fn bucket_label(state: &State, claims: &UploadClaims) -> &'static str {
-    if claims.bucket == state.config.data_engine_bucket_name {
-        "sensitive"
+/// `sensitive` for a data engine bucket, `assets` for the other buckets, after
+/// the CDN prefix of a regional bucket. It is the CDN path prefix and the
+/// counter label.
+fn bucket_label(config: &Config, bucket: &str) -> String {
+    for region in config.upload_regions.values() {
+        if bucket == region.assets_bucket {
+            return format!("{}/assets", region.cdn_prefix);
+        }
+        if region.sensitive_bucket.as_deref() == Some(bucket) {
+            return format!("{}/sensitive", region.cdn_prefix);
+        }
+    }
+    if bucket == config.data_engine_bucket_name {
+        "sensitive".into()
     } else {
-        "assets"
+        "assets".into()
+    }
+}
+
+/// The bucket for a device's upload, picked by its `data_region` label.
+pub async fn upload_bucket(
+    state: &State,
+    device_id: i32,
+    sensitive: bool,
+) -> Result<&'static str, UploadError> {
+    let data_region = sqlx::query_scalar!(
+        r#"
+        SELECT dl.value FROM device_label dl
+        JOIN label l ON l.id = dl.label_id
+        WHERE dl.device_id = $1 AND l.name = 'data_region'
+        "#,
+        device_id
+    )
+    .fetch_optional(&state.pg_pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(device_id, "Failed to read the device data region: {error}");
+        UploadError(StatusCode::SERVICE_UNAVAILABLE, "DatabaseUnavailable")
+    })?;
+    region_bucket(state.config, data_region.as_deref(), sensitive).ok_or_else(|| {
+        tracing::warn!(
+            device_id,
+            data_region,
+            "Refused a sensitive upload: the region has no sensitive bucket"
+        );
+        UploadError(StatusCode::UNPROCESSABLE_ENTITY, "NoSensitiveBucket")
+    })
+}
+
+/// A missing or unknown region uploads to EU. `None` when the region has no
+/// sensitive bucket, since sensitive data must stay in its region.
+fn region_bucket<'config>(
+    config: &'config Config,
+    data_region: Option<&str>,
+    sensitive: bool,
+) -> Option<&'config str> {
+    let Some(region) = data_region.and_then(|name| config.upload_regions.get(name)) else {
+        return Some(if sensitive {
+            &config.data_engine_bucket_name
+        } else {
+            &config.assets_bucket_name
+        });
+    };
+    if sensitive {
+        region.sensitive_bucket.as_deref()
+    } else {
+        Some(&region.assets_bucket)
     }
 }
 
@@ -311,11 +372,7 @@ pub async fn open(
     Json(request): Json<OpenUpload>,
 ) -> Result<Json<OpenedUpload>, UploadError> {
     validate(&request)?;
-    let bucket = if request.sensitive {
-        &state.config.data_engine_bucket_name
-    } else {
-        &state.config.assets_bucket_name
-    };
+    let bucket = upload_bucket(&state, device.id, request.sensitive).await?;
     let upload_id = match &request.crc64nvme {
         Some(crc64nvme) => {
             Storage::initiate_crc_multipart(
@@ -340,7 +397,7 @@ pub async fn open(
     .map_err(storage_error)?;
     let claims = UploadClaims {
         device_id: device.id,
-        bucket: bucket.clone(),
+        bucket: bucket.to_owned(),
         key: request.key,
         upload_id: upload_id.clone(),
         size_bytes: request.size_bytes,
@@ -439,7 +496,7 @@ where
         progress.clone(),
     ));
     let key = claims.key.clone();
-    let bucket = bucket_label(&state, &claims);
+    let bucket = bucket_label(state.config, &claims.bucket);
     let started = Instant::now();
     let etag = upload_part(claims, number, body, size as u64)
         .await
@@ -653,7 +710,7 @@ pub async fn complete(
                 "ChecksumMismatch",
             ));
         }
-        metrics::counter!("smith_upload_completed_parts_total", parts, "bucket" => bucket_label(&state, &claims));
+        metrics::counter!("smith_upload_completed_parts_total", parts, "bucket" => bucket_label(state.config, &claims.bucket));
     }
     Ok(Json(super::route::UploadResult {
         url: object_url(&claims),
@@ -736,6 +793,60 @@ mod tests {
         );
         assert_eq!(missing, [1]);
         assert!(sort_parts(PART_SIZE + 1, vec![part(1, PART_SIZE), part(1, PART_SIZE)]).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn data_region_picks_bucket_prefix_and_signing_region() -> anyhow::Result<()> {
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
+        let regions = serde_json::from_str(regions)?;
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused")?;
+        let state = State::test_state_with_config(pool, |config| config.upload_regions = regions)?;
+        let config = state.config;
+        let cases = [
+            (
+                "missing label",
+                None,
+                false,
+                Some(("upload-assets", "assets", None)),
+            ),
+            (
+                "missing label sensitive",
+                None,
+                true,
+                Some(("upload-sensitive", "sensitive", None)),
+            ),
+            (
+                "eu",
+                Some("eu"),
+                false,
+                Some(("upload-assets", "assets", None)),
+            ),
+            (
+                "unknown value",
+                Some("mars"),
+                true,
+                Some(("upload-sensitive", "sensitive", None)),
+            ),
+            (
+                "us",
+                Some("us"),
+                false,
+                Some(("us-assets", "us-east-2/assets", Some("us-east-2"))),
+            ),
+            ("us sensitive refused", Some("us"), true, None),
+        ];
+        for (name, data_region, sensitive, want) in cases {
+            let got = region_bucket(config, data_region, sensitive).map(|bucket| {
+                (
+                    bucket,
+                    bucket_label(config, bucket),
+                    crate::config::bucket_aws_region(&config.upload_regions, bucket),
+                )
+            });
+            let want = want.map(|(bucket, label, region)| (bucket, label.to_string(), region));
+            assert_eq!(got, want, "{name}");
+        }
         Ok(())
     }
 
