@@ -296,25 +296,71 @@ pub struct UploadRegion {
     pub cdn_prefix: String,
 }
 
-/// The AWS region of a regional bucket, or `None` for a bucket in no region.
-pub fn bucket_aws_region<'regions>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BucketKind {
+    Assets,
+    Sensitive,
+}
+
+impl BucketKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Assets => "assets",
+            Self::Sensitive => "sensitive",
+        }
+    }
+}
+
+pub struct RegionalBucket<'regions> {
+    pub region: &'regions UploadRegion,
+    pub kind: BucketKind,
+}
+
+/// The region holding a bucket, or `None` for an EU bucket.
+pub fn regional_bucket<'regions>(
     regions: &'regions HashMap<String, UploadRegion>,
     bucket: &str,
-) -> Option<&'regions str> {
-    regions
-        .values()
-        .find(|region| {
-            region.assets_bucket == bucket || region.sensitive_bucket.as_deref() == Some(bucket)
-        })
-        .map(|region| region.aws_region.as_str())
+) -> Option<RegionalBucket<'regions>> {
+    regions.values().find_map(|region| {
+        let kind = if region.assets_bucket == bucket {
+            BucketKind::Assets
+        } else if region.sensitive_bucket.as_deref() == Some(bucket) {
+            BucketKind::Sensitive
+        } else {
+            return None;
+        };
+        Some(RegionalBucket { region, kind })
+    })
 }
 
 /// An absent or empty value means no regions, so every upload goes to EU.
-fn parse_upload_regions(value: Option<&str>) -> anyhow::Result<HashMap<String, UploadRegion>> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(HashMap::new()),
-        Some(json) => serde_json::from_str(json).context("UPLOAD_REGIONS is not valid JSON."),
+/// Each bucket may appear once, counting the EU buckets.
+fn parse_upload_regions(
+    value: Option<&str>,
+    eu_buckets: [&str; 2],
+) -> anyhow::Result<HashMap<String, UploadRegion>> {
+    let regions: HashMap<String, UploadRegion> = match value.map(str::trim) {
+        None | Some("") => return Ok(HashMap::new()),
+        Some(json) => serde_json::from_str(json).context("UPLOAD_REGIONS is not valid JSON.")?,
+    };
+    let mut buckets = HashSet::from(eu_buckets);
+    for (name, region) in &regions {
+        anyhow::ensure!(
+            !matches!(region.aws_region.parse(), Ok(s3::Region::Custom { .. })),
+            "UPLOAD_REGIONS {name} has an unknown aws_region."
+        );
+        let region_buckets = [
+            Some(region.assets_bucket.as_str()),
+            region.sensitive_bucket.as_deref(),
+        ];
+        for bucket in region_buckets.into_iter().flatten() {
+            anyhow::ensure!(
+                buckets.insert(bucket),
+                "UPLOAD_REGIONS lists bucket {bucket} twice."
+            );
+        }
     }
+    Ok(regions)
 }
 
 /// Builds the M2M-sub -> holder map from one env var per known holder. Missing
@@ -427,14 +473,26 @@ impl Config {
             }
         };
 
+        let assets_bucket_name =
+            env::var("ASSETS_BUCKET_NAME").context("ASSETS_BUCKET_NAME is required.")?;
+        let data_engine_bucket_name =
+            env::var("DATA_ENGINE_BUCKET_NAME").context("DATA_ENGINE_BUCKET_NAME is required.")?;
+        let upload_regions = parse_upload_regions(
+            match env::var("UPLOAD_REGIONS") {
+                Ok(value) => Some(value),
+                Err(env::VarError::NotPresent) => None,
+                Err(err) => return Err(err).context("Invalid UPLOAD_REGIONS"),
+            }
+            .as_deref(),
+            [&assets_bucket_name, &data_engine_bucket_name],
+        )?;
+
         Ok(Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required.")?,
             packages_bucket_name: env::var("PACKAGES_BUCKET_NAME")
                 .context("PACKAGES_BUCKET_NAME is required.")?,
-            assets_bucket_name: env::var("ASSETS_BUCKET_NAME")
-                .context("ASSETS_BUCKET_NAME is required.")?,
-            data_engine_bucket_name: env::var("DATA_ENGINE_BUCKET_NAME")
-                .context("DATA_ENGINE_BUCKET_NAME is required.")?,
+            assets_bucket_name,
+            data_engine_bucket_name,
             aws_region: env::var("AWS_REGION").context("AWS_REGION is required.")?,
             sentry_url: env::var("SENTRY_URL").ok(),
             slack_hook_url: env::var("SLACK_HOOK_URL").ok(),
@@ -486,7 +544,7 @@ impl Config {
             device_upload_cdn_url: parse_device_upload_cdn_url(
                 env::var("DEVICE_UPLOAD_CDN_URL").ok().as_deref(),
             )?,
-            upload_regions: parse_upload_regions(env::var("UPLOAD_REGIONS").ok().as_deref())?,
+            upload_regions,
         })
     }
 }

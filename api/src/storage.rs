@@ -76,9 +76,9 @@ static UPLOAD_REGIONS: OnceLock<&'static HashMap<String, UploadRegion>> = OnceLo
 fn signing_region_name(bucket_name: &str) -> anyhow::Result<String> {
     let region = UPLOAD_REGIONS
         .get()
-        .and_then(|regions| crate::config::bucket_aws_region(regions, bucket_name));
+        .and_then(|regions| crate::config::regional_bucket(regions, bucket_name));
     match region {
-        Some(region) => Ok(region.to_owned()),
+        Some(found) => Ok(found.region.aws_region.clone()),
         None => Ok(std::env::var("AWS_REGION")?),
     }
 }
@@ -120,10 +120,12 @@ impl Drop for UploadMetrics {
 
 impl Storage {
     /// Signs requests to regional buckets with their own region.
-    pub fn set_upload_regions(regions: &'static HashMap<String, UploadRegion>) {
-        if UPLOAD_REGIONS.set(regions).is_err() {
-            warn!("Upload regions are already set");
-        }
+    pub fn set_upload_regions(
+        regions: &'static HashMap<String, UploadRegion>,
+    ) -> anyhow::Result<()> {
+        UPLOAD_REGIONS
+            .set(regions)
+            .map_err(|_| anyhow::anyhow!("Upload regions are already set."))
     }
 
     pub async fn save_to_s3(
@@ -1463,6 +1465,18 @@ mod tests {
         server.abort();
         assert!(result.is_err());
         assert!(seen.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn regional_bucket_signs_with_its_own_region() -> anyhow::Result<()> {
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"signing-us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
+        let regions: HashMap<_, _> = serde_json::from_str(regions)?;
+        Storage::set_upload_regions(Box::leak(Box::new(regions)))?;
+        assert_eq!(
+            super::signing_region_name("signing-us-assets")?,
+            "us-east-2"
+        );
         Ok(())
     }
 

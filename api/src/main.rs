@@ -194,7 +194,8 @@ fn main() {
     let config: &'static Config = Box::leak(Box::new(
         Config::new().expect("error: failed to construct config"),
     ));
-    storage::Storage::set_upload_regions(&config.upload_regions);
+    storage::Storage::set_upload_regions(&config.upload_regions)
+        .expect("error: upload regions are set once at startup");
 
     let _sentry_guard = Sentry::init(config);
 
