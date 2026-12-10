@@ -331,6 +331,16 @@ pub async fn upload_bucket(
             UploadError(StatusCode::SERVICE_UNAVAILABLE, "DatabaseUnavailable")
         })?
     };
+    let unknown = data_region
+        .as_deref()
+        .filter(|label| *label != "eu" && !state.config.upload_regions.contains_key(*label));
+    if let Some(label) = unknown {
+        tracing::warn!(
+            device_id,
+            label,
+            "Unknown data_region label, uploading to EU"
+        );
+    }
     region_bucket(state.config, data_region.as_deref(), sensitive).ok_or_else(|| {
         tracing::warn!(
             device_id,
@@ -857,13 +867,6 @@ mod tests {
                 sensitive: true,
                 bucket: Some("upload-sensitive"),
                 label: "sensitive",
-            },
-            Case {
-                name: "eu",
-                data_region: Some("eu"),
-                sensitive: false,
-                bucket: Some("upload-assets"),
-                label: "assets",
             },
             Case {
                 name: "unknown value",

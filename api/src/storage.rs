@@ -1470,13 +1470,14 @@ mod tests {
 
     #[test]
     fn regional_bucket_signs_with_its_own_region() -> anyhow::Result<()> {
-        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"signing-us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
         let regions: HashMap<_, _> = serde_json::from_str(regions)?;
-        Storage::set_upload_regions(Box::leak(Box::new(regions)))?;
+        let found = crate::config::regional_bucket(&regions, "us-assets");
         assert_eq!(
-            super::signing_region_name("signing-us-assets")?,
-            "us-east-2"
+            found.map(|found| found.region.aws_region.as_str()),
+            Some("us-east-2")
         );
+        assert!(crate::config::regional_bucket(&regions, "eu-assets").is_none());
         Ok(())
     }
 

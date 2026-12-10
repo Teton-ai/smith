@@ -349,6 +349,10 @@ fn parse_upload_regions(
             !matches!(region.aws_region.parse(), Ok(s3::Region::Custom { .. })),
             "UPLOAD_REGIONS {name} has an unknown aws_region."
         );
+        anyhow::ensure!(
+            !region.cdn_prefix.is_empty(),
+            "UPLOAD_REGIONS {name} has an empty cdn_prefix."
+        );
         let region_buckets = [
             Some(region.assets_bucket.as_str()),
             region.sensitive_bucket.as_deref(),
@@ -481,7 +485,7 @@ impl Config {
             match env::var("UPLOAD_REGIONS") {
                 Ok(value) => Some(value),
                 Err(env::VarError::NotPresent) => None,
-                Err(err) => return Err(err).context("Invalid UPLOAD_REGIONS"),
+                Err(err) => return Err(err).context("Invalid UPLOAD_REGIONS."),
             }
             .as_deref(),
             [&assets_bucket_name, &data_engine_bucket_name],
