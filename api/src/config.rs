@@ -334,30 +334,44 @@ pub fn regional_bucket<'regions>(
 }
 
 /// An absent or empty value means no regions, so every upload goes to EU.
-/// Each bucket may appear once, counting the EU buckets.
+/// Each bucket and CDN prefix may appear once, counting the EU buckets.
 fn parse_upload_regions(
     value: Option<&str>,
-    eu_buckets: [&str; 2],
+    eu_buckets: [&str; 3],
 ) -> anyhow::Result<HashMap<String, UploadRegion>> {
     let regions: HashMap<String, UploadRegion> = match value.map(str::trim) {
         None | Some("") => return Ok(HashMap::new()),
         Some(json) => serde_json::from_str(json).context("UPLOAD_REGIONS is not valid JSON.")?,
     };
     let mut buckets = HashSet::from(eu_buckets);
+    let mut cdn_prefixes = HashSet::new();
     for (name, region) in &regions {
         anyhow::ensure!(
             !matches!(region.aws_region.parse(), Ok(s3::Region::Custom { .. })),
             "UPLOAD_REGIONS {name} has an unknown aws_region."
         );
         anyhow::ensure!(
-            !region.cdn_prefix.is_empty(),
-            "UPLOAD_REGIONS {name} has an empty cdn_prefix."
+            !region.cdn_prefix.is_empty()
+                && region
+                    .cdn_prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+            "UPLOAD_REGIONS {name} needs a cdn_prefix of letters, digits, '-', '_' or '.'."
+        );
+        anyhow::ensure!(
+            cdn_prefixes.insert(region.cdn_prefix.as_str()),
+            "UPLOAD_REGIONS lists cdn_prefix {} twice.",
+            region.cdn_prefix
         );
         let region_buckets = [
             Some(region.assets_bucket.as_str()),
             region.sensitive_bucket.as_deref(),
         ];
         for bucket in region_buckets.into_iter().flatten() {
+            anyhow::ensure!(
+                !bucket.is_empty(),
+                "UPLOAD_REGIONS {name} has an empty bucket name."
+            );
             anyhow::ensure!(
                 buckets.insert(bucket),
                 "UPLOAD_REGIONS lists bucket {bucket} twice."
@@ -477,6 +491,8 @@ impl Config {
             }
         };
 
+        let packages_bucket_name =
+            env::var("PACKAGES_BUCKET_NAME").context("PACKAGES_BUCKET_NAME is required.")?;
         let assets_bucket_name =
             env::var("ASSETS_BUCKET_NAME").context("ASSETS_BUCKET_NAME is required.")?;
         let data_engine_bucket_name =
@@ -488,13 +504,16 @@ impl Config {
                 Err(err) => return Err(err).context("Invalid UPLOAD_REGIONS."),
             }
             .as_deref(),
-            [&assets_bucket_name, &data_engine_bucket_name],
+            [
+                &packages_bucket_name,
+                &assets_bucket_name,
+                &data_engine_bucket_name,
+            ],
         )?;
 
         Ok(Config {
             database_url: env::var("DATABASE_URL").context("DATABASE_URL is required.")?,
-            packages_bucket_name: env::var("PACKAGES_BUCKET_NAME")
-                .context("PACKAGES_BUCKET_NAME is required.")?,
+            packages_bucket_name,
             assets_bucket_name,
             data_engine_bucket_name,
             aws_region: env::var("AWS_REGION").context("AWS_REGION is required.")?,
