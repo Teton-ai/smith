@@ -290,47 +290,18 @@ pub struct Config {
 pub struct UploadRegion {
     pub aws_region: String,
     pub assets_bucket: String,
-    /// Without it, sensitive uploads from the region are refused.
-    pub sensitive_bucket: Option<String>,
-    /// CDN path segment before `assets` or `sensitive`.
+    /// CDN path segment before `assets`.
     pub cdn_prefix: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BucketKind {
-    Assets,
-    Sensitive,
-}
-
-impl BucketKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Assets => "assets",
-            Self::Sensitive => "sensitive",
-        }
-    }
-}
-
-pub struct RegionalBucket<'regions> {
-    pub region: &'regions UploadRegion,
-    pub kind: BucketKind,
 }
 
 /// The region holding a bucket, or `None` for an EU bucket.
 pub fn regional_bucket<'regions>(
     regions: &'regions HashMap<String, UploadRegion>,
     bucket: &str,
-) -> Option<RegionalBucket<'regions>> {
-    regions.values().find_map(|region| {
-        let kind = if region.assets_bucket == bucket {
-            BucketKind::Assets
-        } else if region.sensitive_bucket.as_deref() == Some(bucket) {
-            BucketKind::Sensitive
-        } else {
-            return None;
-        };
-        Some(RegionalBucket { region, kind })
-    })
+) -> Option<&'regions UploadRegion> {
+    regions
+        .values()
+        .find(|region| region.assets_bucket == bucket)
 }
 
 /// An absent or empty value means no regions, so every upload goes to EU.
@@ -363,20 +334,15 @@ fn parse_upload_regions(
             "UPLOAD_REGIONS lists cdn_prefix {} twice.",
             region.cdn_prefix
         );
-        let region_buckets = [
-            Some(region.assets_bucket.as_str()),
-            region.sensitive_bucket.as_deref(),
-        ];
-        for bucket in region_buckets.into_iter().flatten() {
-            anyhow::ensure!(
-                !bucket.is_empty(),
-                "UPLOAD_REGIONS {name} has an empty bucket name."
-            );
-            anyhow::ensure!(
-                buckets.insert(bucket),
-                "UPLOAD_REGIONS lists bucket {bucket} twice."
-            );
-        }
+        let bucket = region.assets_bucket.as_str();
+        anyhow::ensure!(
+            !bucket.is_empty(),
+            "UPLOAD_REGIONS {name} has an empty assets_bucket."
+        );
+        anyhow::ensure!(
+            buckets.insert(bucket),
+            "UPLOAD_REGIONS lists bucket {bucket} twice."
+        );
     }
     Ok(regions)
 }
@@ -423,9 +389,9 @@ mod upload_limit_tests {
             value: Option<String>,
             ok: bool,
         }
-        let region = |aws: &str, assets: &str, sensitive: &str, prefix: &str| {
+        let region = |aws: &str, assets: &str, prefix: &str| {
             format!(
-                r#"{{"aws_region":"{aws}","assets_bucket":"{assets}","sensitive_bucket":{sensitive},"cdn_prefix":"{prefix}"}}"#
+                r#"{{"aws_region":"{aws}","assets_bucket":"{assets}","cdn_prefix":"{prefix}"}}"#
             )
         };
         let us = |entry: String| Some(format!(r#"{{"us":{entry}}}"#));
@@ -443,63 +409,58 @@ mod upload_limit_tests {
                 ok: true,
             },
             Case {
-                name: "us, sensitive null",
-                value: us(region("us-east-2", "us-a", "null", "us-east-2")),
+                name: "us",
+                value: us(region("us-east-2", "us-a", "us-east-2")),
                 ok: true,
             },
             Case {
-                name: "us with sensitive",
-                value: us(region("us-east-2", "us-a", r#""us-s""#, "us-east-2")),
+                name: "deployed value with sensitive_bucket null",
+                value: Some(r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-a","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#.into()),
                 ok: true,
             },
             Case {
                 name: "unknown aws_region",
-                value: us(region("mars-1", "us-a", "null", "us-east-2")),
+                value: us(region("mars-1", "us-a", "us-east-2")),
                 ok: false,
             },
             Case {
                 name: "empty cdn_prefix",
-                value: us(region("us-east-2", "us-a", "null", "")),
+                value: us(region("us-east-2", "us-a", "")),
                 ok: false,
             },
             Case {
                 name: "cdn_prefix with slash",
-                value: us(region("us-east-2", "us-a", "null", "a/b")),
+                value: us(region("us-east-2", "us-a", "a/b")),
                 ok: false,
             },
             Case {
                 name: "empty assets_bucket",
-                value: us(region("us-east-2", "", "null", "us-east-2")),
-                ok: false,
-            },
-            Case {
-                name: "empty sensitive_bucket",
-                value: us(region("us-east-2", "us-a", r#""""#, "us-east-2")),
+                value: us(region("us-east-2", "", "us-east-2")),
                 ok: false,
             },
             Case {
                 name: "reserved eu bucket",
-                value: us(region("us-east-2", "eu-assets", "null", "us-east-2")),
+                value: us(region("us-east-2", "eu-assets", "us-east-2")),
                 ok: false,
             },
             Case {
                 name: "reserved packages bucket",
-                value: us(region("us-east-2", "packages", "null", "us-east-2")),
+                value: us(region("us-east-2", "packages", "us-east-2")),
                 ok: false,
             },
             Case {
                 name: "bucket in two regions",
                 value: two(
-                    region("us-east-2", "shared", "null", "us"),
-                    region("ca-central-1", "shared", "null", "ca"),
+                    region("us-east-2", "shared", "us"),
+                    region("ca-central-1", "shared", "ca"),
                 ),
                 ok: false,
             },
             Case {
                 name: "cdn_prefix in two regions",
                 value: two(
-                    region("us-east-2", "us-a", "null", "same"),
-                    region("ca-central-1", "ca-a", "null", "same"),
+                    region("us-east-2", "us-a", "same"),
+                    region("ca-central-1", "ca-a", "same"),
                 ),
                 ok: false,
             },

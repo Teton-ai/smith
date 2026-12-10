@@ -296,12 +296,12 @@ async fn part_urls(state: &State, claims: &UploadClaims, parts: &[i32]) -> Vec<P
     }
 }
 
-/// `sensitive` for a data engine bucket, `assets` for the other buckets, after
+/// `sensitive` for the data engine bucket, `assets` for the other buckets, after
 /// the CDN prefix of a regional bucket. It is the CDN path prefix and the
 /// counter label.
 fn bucket_label(config: &Config, bucket: &str) -> String {
     match crate::config::regional_bucket(&config.upload_regions, bucket) {
-        Some(found) => format!("{}/{}", found.region.cdn_prefix, found.kind.as_str()),
+        Some(region) => format!("{}/assets", region.cdn_prefix),
         None if bucket == config.data_engine_bucket_name => "sensitive".into(),
         None => "assets".into(),
     }
@@ -313,7 +313,7 @@ pub async fn upload_bucket(
     device_id: i32,
     sensitive: bool,
 ) -> Result<&'static str, UploadError> {
-    let data_region = if state.config.upload_regions.is_empty() {
+    let data_region = if sensitive || state.config.upload_regions.is_empty() {
         None
     } else {
         sqlx::query_scalar!(
@@ -341,35 +341,25 @@ pub async fn upload_bucket(
             "Unknown data_region label, uploading to EU"
         );
     }
-    region_bucket(state.config, data_region.as_deref(), sensitive).ok_or_else(|| {
-        tracing::warn!(
-            device_id,
-            data_region,
-            "Refused a sensitive upload: the region has no sensitive bucket"
-        );
-        UploadError(StatusCode::UNPROCESSABLE_ENTITY, "NoSensitiveBucket")
-    })
+    Ok(region_bucket(
+        state.config,
+        data_region.as_deref(),
+        sensitive,
+    ))
 }
 
-/// A missing or unknown region uploads to EU. `None` when the region has no
-/// sensitive bucket, since sensitive data must stay in its region.
+/// Sensitive uploads always go to EU. Assets from a missing or unknown region go to EU.
 fn region_bucket<'config>(
     config: &'config Config,
     data_region: Option<&str>,
     sensitive: bool,
-) -> Option<&'config str> {
-    let Some(region) = data_region.and_then(|name| config.upload_regions.get(name)) else {
-        return Some(if sensitive {
-            &config.data_engine_bucket_name
-        } else {
-            &config.assets_bucket_name
-        });
-    };
+) -> &'config str {
     if sensitive {
-        region.sensitive_bucket.as_deref()
-    } else {
-        Some(&region.assets_bucket)
+        return &config.data_engine_bucket_name;
     }
+    data_region
+        .and_then(|name| config.upload_regions.get(name))
+        .map_or(&config.assets_bucket_name, |region| &region.assets_bucket)
 }
 
 fn cdn_url(cdn: &str, prefix: &str, presigned: &str) -> anyhow::Result<String> {
@@ -382,7 +372,6 @@ fn cdn_url(cdn: &str, prefix: &str, presigned: &str) -> anyhow::Result<String> {
 
 #[utoipa::path(post,path="/smith/upload-sessions",request_body=OpenUpload,
     responses((status=200,body=OpenedUpload),(status=400,description="Invalid upload"),
-        (status=422,description="NoSensitiveBucket: the device's region has no sensitive bucket"),
         (status=503,description="Database busy, retry after the Retry-After delay")),security(("device_token"=[])))]
 pub async fn open(
     device: AuthedDevice,
@@ -815,27 +804,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_route_errors_have_no_body() -> anyhow::Result<()> {
-        let cases = [
-            ("refused", StatusCode::UNPROCESSABLE_ENTITY, None),
-            (
-                "busy",
-                StatusCode::SERVICE_UNAVAILABLE,
-                Some(RETRY_AFTER_SECONDS),
-            ),
-        ];
-        for (name, status, retry_after) in cases {
-            let response = UploadError(status, "Code").into_empty_response();
-            assert_eq!(response.status(), status, "{name}");
-            let header = response.headers().get(header::RETRY_AFTER);
-            assert_eq!(
-                header.and_then(|value| value.to_str().ok()),
-                retry_after,
-                "{name}"
-            );
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
-            assert!(body.is_empty(), "{name}");
-        }
+    async fn legacy_route_busy_error_has_no_body() -> anyhow::Result<()> {
+        let response = UploadError(StatusCode::SERVICE_UNAVAILABLE, "Code").into_empty_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], RETRY_AFTER_SECONDS);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+        assert!(body.is_empty());
         Ok(())
     }
 
@@ -845,10 +819,10 @@ mod tests {
             name: &'static str,
             data_region: Option<&'static str>,
             sensitive: bool,
-            bucket: Option<&'static str>,
+            bucket: &'static str,
             label: &'static str,
         }
-        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","cdn_prefix":"us-east-2"}}"#;
         let regions = serde_json::from_str(regions)?;
         let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused")?;
         let state = State::test_state_with_config(pool, |config| config.upload_regions = regions)?;
@@ -858,43 +832,42 @@ mod tests {
                 name: "missing label",
                 data_region: None,
                 sensitive: false,
-                bucket: Some("upload-assets"),
+                bucket: "upload-assets",
                 label: "assets",
             },
             Case {
                 name: "missing label sensitive",
                 data_region: None,
                 sensitive: true,
-                bucket: Some("upload-sensitive"),
+                bucket: "upload-sensitive",
                 label: "sensitive",
             },
             Case {
                 name: "unknown value",
                 data_region: Some("mars"),
                 sensitive: true,
-                bucket: Some("upload-sensitive"),
+                bucket: "upload-sensitive",
                 label: "sensitive",
             },
             Case {
                 name: "us",
                 data_region: Some("us"),
                 sensitive: false,
-                bucket: Some("us-assets"),
+                bucket: "us-assets",
                 label: "us-east-2/assets",
             },
             Case {
-                name: "us sensitive refused",
+                name: "us sensitive stays in EU",
                 data_region: Some("us"),
                 sensitive: true,
-                bucket: None,
-                label: "",
+                bucket: "upload-sensitive",
+                label: "sensitive",
             },
         ];
         for case in cases {
-            let got = region_bucket(config, case.data_region, case.sensitive)
-                .map(|bucket| (bucket, bucket_label(config, bucket)));
-            let want = case.bucket.map(|bucket| (bucket, case.label.to_string()));
-            assert_eq!(got, want, "{}", case.name);
+            let bucket = region_bucket(config, case.data_region, case.sensitive);
+            assert_eq!(bucket, case.bucket, "{}", case.name);
+            assert_eq!(bucket_label(config, bucket), case.label, "{}", case.name);
         }
         Ok(())
     }

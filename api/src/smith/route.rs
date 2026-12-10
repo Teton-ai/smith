@@ -447,7 +447,6 @@ fn uploads_busy() -> Response {
   responses(
         (status = 200, description = "File uploaded successfully", body = UploadResult),
         (status = 400, description = "Bad request"),
-        (status = 422, description = "The device's region has no sensitive bucket. Empty body"),
         (status = 500, description = "Internal server error"),
         (status = 503, description = "Too many uploads in progress or database busy, retry after the Retry-After delay. Empty body")
   ),

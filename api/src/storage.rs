@@ -78,7 +78,7 @@ fn signing_region_name(bucket_name: &str) -> anyhow::Result<String> {
         .get()
         .and_then(|regions| crate::config::regional_bucket(regions, bucket_name));
     match region {
-        Some(found) => Ok(found.region.aws_region.clone()),
+        Some(region) => Ok(region.aws_region.clone()),
         None => Ok(std::env::var("AWS_REGION")?),
     }
 }
@@ -1470,11 +1470,11 @@ mod tests {
 
     #[test]
     fn regional_bucket_signs_with_its_own_region() -> anyhow::Result<()> {
-        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","sensitive_bucket":null,"cdn_prefix":"us-east-2"}}"#;
+        let regions = r#"{"us":{"aws_region":"us-east-2","assets_bucket":"us-assets","cdn_prefix":"us-east-2"}}"#;
         let regions: HashMap<_, _> = serde_json::from_str(regions)?;
         let found = crate::config::regional_bucket(&regions, "us-assets");
         assert_eq!(
-            found.map(|found| found.region.aws_region.as_str()),
+            found.map(|region| region.aws_region.as_str()),
             Some("us-east-2")
         );
         assert!(crate::config::regional_bucket(&regions, "eu-assets").is_none());
