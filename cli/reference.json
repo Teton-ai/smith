@@ -1,6 +1,6 @@
 {
   "name": "sm",
-  "version": "0.2.252",
+  "version": "0.2.253",
   "about": "Smith CLI - Fleet management tool",
   "global_options": [],
   "commands": [
