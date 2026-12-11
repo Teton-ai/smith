@@ -1668,6 +1668,7 @@ pub async fn get_device_release(
     ),
     request_body = UpdateDeviceRelease,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = 200, description = "Device target release updated successfully"),
         (status = 404, description = "Release not found"),
         (status = 500, description = "Failed to update device target release", body = String),
@@ -1683,6 +1684,9 @@ pub async fn update_device_target_release(
     Extension(current_user): Extension<CurrentUser>,
     Json(device_release): Json<UpdateDeviceRelease>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let target_release_id = device_release.target_release_id;
     let releases = sqlx::query!(
         "SELECT COUNT(*) FROM release WHERE id = $1",
@@ -1782,7 +1786,10 @@ pub async fn update_devices_follow_latest(
     Extension(current_user): Extension<CurrentUser>,
     Json(body): Json<FollowLatestRequest>,
 ) -> axum::response::Result<Json<FollowLatestUpdated>, StatusCode> {
-    if !authorization::check(current_user, "devices", "write") {
+    if !authorization::check(current_user.clone(), "devices", "write") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !authorization::can_release(&current_user) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1902,6 +1909,7 @@ async fn set_devices_follow_latest(
     path = "/devices/release",
     request_body = UpdateDevicesRelease,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = 200, description = "Devices target release updated successfully"),
         (status = 404, description = "Release not found"),
         (status = 500, description = "Failed to update devices target release", body = String),
@@ -1916,6 +1924,9 @@ pub async fn update_devices_target_release(
     Extension(current_user): Extension<CurrentUser>,
     Json(devices_release): Json<UpdateDevicesRelease>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let target_release_id = devices_release.target_release_id;
     let release = get_release_by_id(target_release_id, &state.pg_pool)
         .await

@@ -3,6 +3,7 @@ use super::{
     content_disposition_for, content_type_for, object_key, total_parts,
 };
 use crate::State;
+use crate::middlewares::authorization;
 use crate::release::get_release_by_id;
 use crate::storage::{self, Storage};
 use crate::user::CurrentUser;
@@ -153,6 +154,7 @@ async fn build_plan(os: &Os, state: &State) -> Result<OsUploadPlan, StatusCode> 
     params(("release_id" = i32, Path)),
     request_body = NewOsUpload,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "Upload opened", body = OsUploadPlan),
         (status = StatusCode::BAD_REQUEST, description = "Invalid file name, checksum or part size"),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
@@ -168,6 +170,9 @@ pub async fn create_os_upload(
     Extension(current_user): Extension<CurrentUser>,
     Json(request): Json<NewOsUpload>,
 ) -> axum::response::Result<(StatusCode, Json<OsUploadPlan>), StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     require_draft_release(release_id, &state).await?;
 
     validate_file_name(&request.file_name)?;
@@ -256,6 +261,7 @@ pub async fn create_os_upload(
     ),
     request_body = OsPartReport,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Part recorded"),
         (status = StatusCode::BAD_REQUEST, description = "Part number outside the upload"),
         (status = StatusCode::NOT_FOUND, description = "No image on this release"),
@@ -267,8 +273,12 @@ pub async fn create_os_upload(
 pub async fn report_os_part(
     Path((release_id, part_number)): Path<(i32, i32)>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(report): Json<OsPartReport>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     require_draft_release(release_id, &state).await?;
 
     let os = load_os(release_id, &state.pg_pool)
@@ -327,6 +337,7 @@ pub async fn report_os_part(
     path = "/releases/{release_id}/os/complete",
     params(("release_id" = i32, Path)),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, description = "Image assembled and ready", body = Os),
         (status = StatusCode::NOT_FOUND, description = "No image on this release"),
         (status = StatusCode::CONFLICT, description = "Upload incomplete, or assembled size does not match"),
@@ -337,7 +348,11 @@ pub async fn report_os_part(
 pub async fn complete_os_upload(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
 ) -> axum::response::Result<Json<Os>, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     require_draft_release(release_id, &state).await?;
 
     let os = load_os(release_id, &state.pg_pool)
@@ -540,6 +555,7 @@ async fn delete_os_image(os: &Os, state: &State) -> Result<(), StatusCode> {
     path = "/releases/{release_id}/os",
     params(("release_id" = i32, Path)),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Image removed"),
         (status = StatusCode::NOT_FOUND, description = "No image on this release"),
         (status = StatusCode::CONFLICT, description = "Release is yanked or not in draft"),
@@ -550,7 +566,11 @@ async fn delete_os_image(os: &Os, state: &State) -> Result<(), StatusCode> {
 pub async fn delete_os(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     require_draft_release(release_id, &state).await?;
 
     let os = load_os(release_id, &state.pg_pool)

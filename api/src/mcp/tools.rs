@@ -406,8 +406,13 @@ impl SmithMcp {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn publish_release(&self, Parameters(params): Parameters<ReleaseParams>) -> ToolResult {
+    async fn publish_release(
+        &self,
+        Parameters(params): Parameters<ReleaseParams>,
+        Extension(parts): Extension<Parts>,
+    ) -> ToolResult {
         self.update_release(
+            current_user(&parts)?,
             params.release_id,
             UpdateRelease {
                 draft: Some(false),
@@ -426,8 +431,13 @@ impl SmithMcp {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn set_release_lts(&self, Parameters(params): Parameters<SetLtsParams>) -> ToolResult {
+    async fn set_release_lts(
+        &self,
+        Parameters(params): Parameters<SetLtsParams>,
+        Extension(parts): Extension<Parts>,
+    ) -> ToolResult {
         self.update_release(
+            current_user(&parts)?,
             params.release_id,
             UpdateRelease {
                 draft: None,
@@ -446,8 +456,13 @@ impl SmithMcp {
         idempotent_hint = true,
         open_world_hint = false
     ))]
-    async fn yank_release(&self, Parameters(params): Parameters<YankParams>) -> ToolResult {
+    async fn yank_release(
+        &self,
+        Parameters(params): Parameters<YankParams>,
+        Extension(parts): Extension<Parts>,
+    ) -> ToolResult {
         self.update_release(
+            current_user(&parts)?,
             params.release_id,
             UpdateRelease {
                 draft: None,
@@ -709,10 +724,16 @@ impl SmithMcp {
         Ok(release)
     }
 
-    async fn update_release(&self, release_id: i32, update: UpdateRelease) -> ToolResult {
+    async fn update_release(
+        &self,
+        user: CurrentUser,
+        release_id: i32,
+        update: UpdateRelease,
+    ) -> ToolResult {
         call(release_route::update_release(
             Path(release_id),
             AxumExtension(self.state.clone()),
+            AxumExtension(user),
             AxumJson(update),
         ))
         .await?;

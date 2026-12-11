@@ -16,6 +16,11 @@
 #   recipes:write      create / update / delete recipes
 # User permissions:
 #   users:read         view the user list and role definitions
+# Release permissions:
+#   releases:write     upload packages and OS images; create, edit, promote,
+#                      deploy or roll back releases and distributions; point
+#                      devices at a release. smithd installs release packages
+#                      as root, so this is root on every device it reaches.
 
 [roles.default]
 description = "Standard user: manage devices, run safe commands, trigger vetted recipes"
@@ -38,4 +43,5 @@ permissions = [
     { action = "files", resource = "commands" },
     { action = "write", resource = "recipes" },
     { action = "read", resource = "users" },
+    { action = "write", resource = "releases" },
 ]

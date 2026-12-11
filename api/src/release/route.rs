@@ -1,4 +1,5 @@
 use crate::State;
+use crate::middlewares::authorization;
 use crate::package::{Package, extract_services_from_deb};
 use crate::release::{Release, get_release_by_id};
 use crate::storage::Storage;
@@ -97,6 +98,7 @@ pub async fn get_release(
     ),
     request_body = UpdateRelease,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Release updated successfully"),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
         (status = StatusCode::CONFLICT, description = "Cannot mark a draft, yanked or release candidate as LTS"),
@@ -110,8 +112,12 @@ pub async fn get_release(
 pub async fn update_release(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(update_release): Json<UpdateRelease>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut tx = state.pg_pool.begin().await.map_err(|err| {
         error!("Failed to start transaction {err}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -222,6 +228,7 @@ pub struct ReplacementPackage {
     ),
     request_body = ReplacementPackage,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "Package added to release successfully"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to add package to release"),
     ),
@@ -233,8 +240,12 @@ pub struct ReplacementPackage {
 pub async fn add_package_to_release(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(package): Json<ReplacementPackage>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let release = get_release_by_id(release_id, &state.pg_pool)
         .await
         .map_err(|err| {
@@ -372,6 +383,7 @@ pub async fn get_distribution_release_packages(
         ("package_id" = i32, Path),
     ),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, description = "Successfully updated release package "),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to update release package"),
     ),
@@ -383,8 +395,12 @@ pub async fn get_distribution_release_packages(
 pub async fn update_package_for_release(
     Path((release_id, package_id)): Path<(i32, i32)>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(package): Json<ReplacementPackage>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let release = get_release_by_id(release_id, &state.pg_pool)
         .await
         .map_err(|err| {
@@ -425,6 +441,7 @@ pub async fn update_package_for_release(
         ("package_id" = i32, Path),
     ),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Successfully deleted package from the release"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to delete the package from the release"),
     ),
@@ -436,7 +453,11 @@ pub async fn update_package_for_release(
 pub async fn delete_package_for_release(
     Path((release_id, package_id)): Path<(i32, i32)>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let release = get_release_by_id(release_id, &state.pg_pool)
         .await
         .map_err(|err| {
@@ -542,6 +563,7 @@ pub async fn get_release_services(
     ),
     request_body = ReleaseServiceInput,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "Service added to release successfully", body = ReleaseService),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
         (status = StatusCode::CONFLICT, description = "Release is yanked or not in draft, or service already exists"),
@@ -555,8 +577,12 @@ pub async fn get_release_services(
 pub async fn create_release_service(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(service): Json<ReleaseServiceInput>,
 ) -> axum::response::Result<(StatusCode, Json<ReleaseService>), StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // Verify release exists and is in draft mode
     let release = get_release_by_id(release_id, &state.pg_pool)
         .await
@@ -615,6 +641,7 @@ pub async fn create_release_service(
         ("service_id" = i32, Path, description = "Service ID")
     ),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Service removed from release successfully"),
         (status = StatusCode::NOT_FOUND, description = "Release or service not found"),
         (status = StatusCode::CONFLICT, description = "Release is yanked or not in draft"),
@@ -628,7 +655,11 @@ pub async fn create_release_service(
 pub async fn delete_release_service(
     Path((release_id, service_id)): Path<(i32, i32)>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     // Verify release exists and is in draft mode
     let release = get_release_by_id(release_id, &state.pg_pool)
         .await
@@ -681,6 +712,7 @@ pub struct PromoteReleaseRequest {
     ),
     request_body = PromoteReleaseRequest,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "New release created from RC", body = i32),
         (status = StatusCode::BAD_REQUEST, description = "Release is not a release candidate"),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
@@ -698,6 +730,9 @@ pub async fn promote_release(
     Extension(current_user): Extension<CurrentUser>,
     Json(req): Json<PromoteReleaseRequest>,
 ) -> axum::response::Result<(StatusCode, Json<i32>), StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let source = get_release_by_id(release_id, &state.pg_pool)
         .await
         .map_err(|err| {

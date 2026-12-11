@@ -6,6 +6,7 @@ use crate::deployment::{
     rollback_release, rollout_progress, stagger_policy,
 };
 use crate::error::ApiError;
+use crate::middlewares::authorization;
 use crate::user::CurrentUser;
 use axum::body::Bytes;
 use axum::extract::{Path, Query};
@@ -52,6 +53,7 @@ pub async fn api_get_release_deployment(
     ),
   request_body = DeploymentRequest,
   responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, body = Deployment),
         (status = StatusCode::BAD_REQUEST, description = "Release is draft or yanked, device selection is invalid, a deployment is already in progress, or no eligible devices matched"),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
@@ -67,6 +69,9 @@ pub async fn api_release_deployment(
     Extension(current_user): Extension<CurrentUser>,
     body: Bytes,
 ) -> Result<Json<Deployment>, ApiError> {
+    if !authorization::can_release(&current_user) {
+        return Err(ApiError::Forbidden);
+    }
     let request = parse_deployment_request(&body)?;
     let user_email = current_user_email(&state, &current_user).await;
 
@@ -125,6 +130,7 @@ pub async fn api_get_deployment_devices(
         ("release_id" = i32, Path),
     ),
   responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, body = Deployment),
         (status = StatusCode::BAD_REQUEST, description = "Canary devices have not finished updating or are unhealthy, or the release is a release candidate, yanked, or its deployment was canceled"),
         (status = StatusCode::NOT_FOUND, description = "Deployment not found"),
@@ -139,6 +145,9 @@ pub async fn api_confirm_full_rollout(
     Extension(state): Extension<State>,
     Extension(current_user): Extension<CurrentUser>,
 ) -> Result<(StatusCode, Json<Deployment>), ApiError> {
+    if !authorization::can_release(&current_user) {
+        return Err(ApiError::Forbidden);
+    }
     let user_email = current_user_email(&state, &current_user).await;
 
     let deployment = confirm_full_rollout(
@@ -166,6 +175,7 @@ pub async fn api_confirm_full_rollout(
     ),
   request_body = RollbackRequest,
   responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, body = RollbackResult),
         (status = StatusCode::BAD_REQUEST, description = "Release is not yanked, or the target is not a stable release in the same distribution"),
         (status = StatusCode::NOT_FOUND, description = "Release not found"),
@@ -181,6 +191,9 @@ pub async fn api_rollback_release(
     Extension(current_user): Extension<CurrentUser>,
     Json(request): Json<RollbackRequest>,
 ) -> Result<Json<RollbackResult>, ApiError> {
+    if !authorization::can_release(&current_user) {
+        return Err(ApiError::Forbidden);
+    }
     let user_email = current_user_email(&state, &current_user).await;
 
     let result = rollback_release(
@@ -242,6 +255,7 @@ pub async fn api_get_stagger_policy(
         ("release_id" = i32, Path),
     ),
   responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, body = FinishNowResult),
   ),
   security(
@@ -254,6 +268,9 @@ pub async fn api_finish_now(
     Extension(state): Extension<State>,
     Extension(current_user): Extension<CurrentUser>,
 ) -> Result<Json<FinishNowResult>, ApiError> {
+    if !authorization::can_release(&current_user) {
+        return Err(ApiError::Forbidden);
+    }
     let user_email = current_user_email(&state, &current_user).await;
 
     let result = finish_now(

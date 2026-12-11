@@ -136,9 +136,15 @@ pub async fn authenticate(
         }
     };
 
-    let current_user = CurrentUser::build(&pool, &authorization, user_id)
+    let mut current_user = CurrentUser::build(&pool, &authorization, user_id)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    // Machine clients (CI) have no email to match the accounts file on, so
+    // their role is looked up by token subject on every request.
+    if is_m2m_token && let Some(role) = state.accounts.machine_client_role(&claims.sub) {
+        current_user.grant_role(&authorization, role);
+    }
 
     Ok((current_user, holder))
 }
