@@ -26,6 +26,11 @@ pub struct Deployment {
     pub id: i32,
     pub release_id: i32,
     pub status: DeploymentStatus,
+    /// When a stable release's full rollout was confirmed. The deployment
+    /// stays in progress until the rollout completes.
+    pub confirmed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the deployment completes even if devices are still pending.
+    pub times_out_at: Option<chrono::DateTime<chrono::Utc>>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }

@@ -197,10 +197,17 @@ export const DeploymentStatus = {
 } as const;
 
 export interface Deployment {
+	/**
+	 * When a stable release's full rollout was confirmed. The deployment
+	 * stays in progress until the rollout completes.
+	 */
+	confirmed_at?: string;
 	created_at: string;
 	id: number;
 	release_id: number;
 	status: DeploymentStatus;
+	/** When the deployment completes even if devices are still pending. */
+	times_out_at?: string;
 	updated_at: string;
 }
 
@@ -216,6 +223,7 @@ export const DeploymentDeviceState = {
 	scheduled: "scheduled",
 	offline: "offline",
 	updating: "updating",
+	timed_out: "timed_out",
 } as const;
 
 export type DeploymentDeviceWithStatusLabels = { [key: string]: string };
@@ -250,6 +258,8 @@ export interface DeploymentWave {
 	opens_at: string;
 	scheduled: number;
 	superseded: number;
+	/** Hadn't updated when the deployment completed. Frozen from then on. */
+	timed_out: number;
 	total: number;
 	/** Devices currently on the release whose watchdog services are failing. */
 	unhealthy: number;
@@ -14866,6 +14876,396 @@ export const useUpdateDistributionArchived = <
 		queryClient,
 	);
 };
+
+/**
+ * @summary Deployments of every release in a distribution, newest first.
+ */
+export const useApiGetDistributionDeploymentsHook = () => {
+	const apiGetDistributionDeployments = useClientMutator<Deployment[]>();
+
+	return useCallback(
+		(distributionId: number, signal?: AbortSignal) => {
+			return apiGetDistributionDeployments({
+				url: `/distributions/${distributionId}/deployments`,
+				method: "GET",
+				signal,
+			});
+		},
+		[apiGetDistributionDeployments],
+	);
+};
+
+export const getApiGetDistributionDeploymentsInfiniteQueryKey = (
+	distributionId: number,
+) => {
+	return ["infinite", `/distributions/${distributionId}/deployments`] as const;
+};
+
+export const getApiGetDistributionDeploymentsQueryKey = (
+	distributionId: number,
+) => {
+	return [`/distributions/${distributionId}/deployments`] as const;
+};
+
+export const useApiGetDistributionDeploymentsInfiniteQueryOptions = <
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+) => {
+	const { query: queryOptions } = options ?? {};
+
+	const queryKey =
+		queryOptions?.queryKey ??
+		getApiGetDistributionDeploymentsInfiniteQueryKey(distributionId);
+
+	const apiGetDistributionDeployments = useApiGetDistributionDeploymentsHook();
+
+	const queryFn: QueryFunction<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	> = ({ signal }) => apiGetDistributionDeployments(distributionId, signal);
+
+	return {
+		queryKey,
+		queryFn,
+		enabled: distributionId !== null && distributionId !== undefined,
+		...queryOptions,
+	} as UseInfiniteQueryOptions<
+		Awaited<
+			ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+		>,
+		TError,
+		TData
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+};
+
+export type ApiGetDistributionDeploymentsInfiniteQueryResult = NonNullable<
+	Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+>;
+export type ApiGetDistributionDeploymentsInfiniteQueryError = unknown;
+
+export function useApiGetDistributionDeploymentsInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options: {
+		query: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				DefinedInitialDataOptions<
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>,
+					TError,
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): DefinedUseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDistributionDeploymentsInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				UndefinedInitialDataOptions<
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>,
+					TError,
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDistributionDeploymentsInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+/**
+ * @summary Deployments of every release in a distribution, newest first.
+ */
+
+export function useApiGetDistributionDeploymentsInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+} {
+	const queryOptions = useApiGetDistributionDeploymentsInfiniteQueryOptions(
+		distributionId,
+		options,
+	);
+
+	const query = useInfiniteQuery(
+		queryOptions,
+		queryClient,
+	) as UseInfiniteQueryResult<TData, TError> & {
+		queryKey: DataTag<QueryKey, TData, TError>;
+	};
+
+	return withQueryKey(query, queryOptions.queryKey);
+}
+
+export const useApiGetDistributionDeploymentsQueryOptions = <
+	TData = Awaited<
+		ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+) => {
+	const { query: queryOptions } = options ?? {};
+
+	const queryKey =
+		queryOptions?.queryKey ??
+		getApiGetDistributionDeploymentsQueryKey(distributionId);
+
+	const apiGetDistributionDeployments = useApiGetDistributionDeploymentsHook();
+
+	const queryFn: QueryFunction<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+	> = ({ signal }) => apiGetDistributionDeployments(distributionId, signal);
+
+	return {
+		queryKey,
+		queryFn,
+		enabled: distributionId !== null && distributionId !== undefined,
+		...queryOptions,
+	} as UseQueryOptions<
+		Awaited<
+			ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+		>,
+		TError,
+		TData
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+};
+
+export type ApiGetDistributionDeploymentsQueryResult = NonNullable<
+	Awaited<ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>>
+>;
+export type ApiGetDistributionDeploymentsQueryError = unknown;
+
+export function useApiGetDistributionDeployments<
+	TData = Awaited<
+		ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options: {
+		query: Partial<
+			UseQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				DefinedInitialDataOptions<
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>,
+					TError,
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDistributionDeployments<
+	TData = Awaited<
+		ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				UndefinedInitialDataOptions<
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>,
+					TError,
+					Awaited<
+						ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+					>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDistributionDeployments<
+	TData = Awaited<
+		ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+/**
+ * @summary Deployments of every release in a distribution, newest first.
+ */
+
+export function useApiGetDistributionDeployments<
+	TData = Awaited<
+		ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+	>,
+	TError = unknown,
+>(
+	distributionId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<
+					ReturnType<ReturnType<typeof useApiGetDistributionDeploymentsHook>>
+				>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+} {
+	const queryOptions = useApiGetDistributionDeploymentsQueryOptions(
+		distributionId,
+		options,
+	);
+
+	const query = useQuery(queryOptions, queryClient) as UseQueryResult<
+		TData,
+		TError
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+	return withQueryKey(query, queryOptions.queryKey);
+}
 
 export const useGetDistributionReleasesHook = () => {
 	const getDistributionReleases = useClientMutator<Release[]>();

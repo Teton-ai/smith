@@ -3,7 +3,8 @@ use crate::deployment::{
     Deployment, DeploymentDeviceWithStatus, DeploymentWave, DeviceServiceHealth, FinishNowResult,
     RollbackRequest, RollbackResult, RolloutProgress, StaggerPolicy, confirm_full_rollout,
     finish_now, get_deployment, get_deployment_service_health, get_deployment_waves,
-    get_devices_in_deployment, new_deployment, rollback_release, rollout_progress, stagger_policy,
+    get_devices_in_deployment, get_distribution_deployments, new_deployment, rollback_release,
+    rollout_progress, stagger_policy,
 };
 use crate::error::ApiError;
 use crate::user::CurrentUser;
@@ -331,6 +332,33 @@ pub async fn api_get_deployment_waves(
             tracing::error!("Failed to get deployment waves for release {release_id}: {e:?}");
         })?;
     Ok(Json(waves))
+}
+
+/// Deployments of every release in a distribution, newest first.
+#[utoipa::path(
+    get,
+    path = "/distributions/{distribution_id}/deployments",
+    params(
+        ("distribution_id" = i32, Path),
+    ),
+    responses(
+        (status = StatusCode::OK, body = Vec<Deployment>),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = TAG
+)]
+pub async fn api_get_distribution_deployments(
+    Path(distribution_id): Path<i32>,
+    Extension(state): Extension<State>,
+) -> Result<Json<Vec<Deployment>>, ApiError> {
+    let deployments = get_distribution_deployments(distribution_id, &state.pg_pool)
+        .await
+        .inspect_err(|e| {
+            tracing::error!("Failed to get deployments for distribution {distribution_id}: {e:?}");
+        })?;
+    Ok(Json(deployments))
 }
 
 async fn current_user_email(state: &State, current_user: &CurrentUser) -> Option<String> {

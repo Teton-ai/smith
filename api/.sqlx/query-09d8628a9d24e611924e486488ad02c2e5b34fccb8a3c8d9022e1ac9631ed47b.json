@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH completed AS (\n            UPDATE deployment dep SET status = 'done', updated_at = NOW()\n            FROM release r\n            WHERE r.id = dep.release_id\n              AND dep.status = 'in_progress'\n              AND (r.release_candidate OR dep.confirmed_at IS NOT NULL)\n              AND (dep.times_out_at <= NOW() OR NOT EXISTS (\n                  SELECT 1 FROM deployment_device_state ds\n                  WHERE ds.deployment_id = dep.id AND ds.state IN ('scheduled', 'updating')\n              ))\n            RETURNING dep.id, dep.release_id\n        ), timed_out AS (\n            UPDATE deployment_devices dd SET timed_out = true\n            FROM completed c, deployment_device_state ds\n            WHERE dd.deployment_id = c.id\n              AND ds.deployment_id = dd.deployment_id\n              AND ds.device_id = dd.device_id\n              AND ds.state IN ('scheduled', 'updating', 'offline')\n        )\n        SELECT release_id AS \"release_id!\" FROM completed",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "release_id!",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "09d8628a9d24e611924e486488ad02c2e5b34fccb8a3c8d9022e1ac9631ed47b"
+}

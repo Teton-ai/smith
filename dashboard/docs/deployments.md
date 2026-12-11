@@ -88,6 +88,12 @@ Confirming a full rollout does not move every device at once. When a whole site 
 
 The deployment page shows a **Phase 3: Staggered rollout** section after confirm, with how many devices are scheduled, eligible and updated, when the next group opens and when the last one does. **Finish now** opens every remaining group at once; it asks for confirmation because some departments may have trouble updating all their devices together, and it is meant for emergencies only. Finishing early is posted to the deployment Slack channel.
 
+### Completion
+
+A deployment stays in progress until its rollout completes: once no device is waiting for its group or online without the release yet, or at its timeout, whichever comes first. The timeout is twice the stagger window after confirm, and at least an hour. Offline devices don't hold a rollout open. Devices that haven't updated by then are marked **Timed out**; they keep their target and update when they can, but the deployment's result doesn't change. A release candidate's deployment completes the same way, starting when it is created.
+
+The distribution page marks a release as **Deploying** while its deployment is in progress, from canaries to completion.
+
 ### Deploy to Selected
 
 Deploying a release directly to selected devices from the device list follows the same rule above 15 devices: the selection is staggered over up to 95 minutes, and the deploy dialog says so before you submit. **Deploy all at once** skips the stagger after the same emergency confirmation. Selections of 15 devices or fewer update right away. The CLI uses the same default.
