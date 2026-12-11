@@ -737,20 +737,6 @@ const DeploymentStatusPage = () => {
 							/>
 						</div>
 
-						{deployment.status === "InProgress" && (
-							<div className="mt-6 p-4 bg-yellow-50 border border-yellow-200 rounded-lg">
-								<p className="text-sm text-yellow-800">
-									<strong>Note:</strong> This page will automatically refresh
-									every 5 seconds to show the latest status.{" "}
-									{isCanaryComplete()
-										? release.release_candidate
-											? "All selected devices are running this release candidate."
-											: "Please confirm full rollout to proceed."
-										: "You can safely navigate away and return later."}
-								</p>
-							</div>
-						)}
-
 						<div
 							id="deployment-device-list"
 							hidden={selectedWave === null && devices.length === 0}
