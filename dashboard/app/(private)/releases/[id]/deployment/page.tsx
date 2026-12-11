@@ -10,7 +10,6 @@ import {
 	Rocket,
 	XCircle,
 } from "lucide-react";
-import moment from "moment";
 import { useEffect, useId, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -30,6 +29,7 @@ import { Button } from "@/app/components/button";
 import { EmergencyConfirmModal } from "@/app/components/modal";
 import { RelativeTime } from "@/app/components/RelativeTime";
 import { requestErrorMessage } from "@/app/utils/release";
+import { DeploymentWaves } from "./DeploymentWaves";
 import {
 	type DeviceServiceHealth,
 	useDeploymentServiceHealth,
@@ -42,7 +42,13 @@ const formatClock = (date: string) =>
  * Counts every device currently targeting the release, so canaries show as
  * updated and a device moved to another release since drops out.
  */
-const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
+const StaggeredRolloutProgress = ({
+	releaseId,
+	readOnly,
+}: {
+	releaseId: number;
+	readOnly: boolean;
+}) => {
 	const queryClient = useQueryClient();
 	const [confirmOpen, setConfirmOpen] = useState(false);
 	const [finishError, setFinishError] = useState<string | null>(null);
@@ -117,7 +123,7 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 					</p>
 				)}
 			</div>
-			{waiting && (
+			{waiting && !readOnly && (
 				<div className="mt-4">
 					<Button
 						variant="secondary"
@@ -143,6 +149,35 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 	);
 };
 
+// The server computes the state, so the list matches the wave summary.
+const DEVICE_STATUS: Record<
+	DeploymentDeviceWithStatus["state"],
+	{ label: string; color: string }
+> = {
+	updated: {
+		label: "Updated",
+		color: "text-green-700 bg-green-100 border-green-200",
+	},
+	updating: {
+		label: "Updating...",
+		color: "text-blue-700 bg-blue-100 border-blue-200",
+	},
+	scheduled: {
+		label: "Waiting for wave",
+		color: "text-gray-700 bg-gray-100 border-gray-200",
+	},
+	offline: {
+		label: "Offline",
+		color: "text-amber-800 bg-amber-50 border-amber-200",
+	},
+	superseded: {
+		label: "Moved to another release",
+		color: "text-gray-700 bg-gray-100 border-gray-200",
+	},
+};
+
+const DEVICE_LIST_LIMIT = 25;
+
 const DeploymentStatusPage = () => {
 	const params = useParams();
 	const navigate = useNavigate();
@@ -152,6 +187,19 @@ const DeploymentStatusPage = () => {
 	const [promoteVersion, setPromoteVersion] = useState("");
 	const promoteVersionId = useId();
 	const [confirmError, setConfirmError] = useState<string | null>(null);
+	const [waveSelection, setWaveSelection] = useState<{
+		releaseId: number;
+		wave: number;
+	} | null>(null);
+	const selectedWave =
+		waveSelection?.releaseId === releaseId ? waveSelection.wave : null;
+	// Waves of a large fleet hold hundreds of devices, so lists start short.
+	// Keyed by the list shown, so switching waves collapses it again.
+	const deviceListKey = `${releaseId}:${selectedWave}`;
+	const [expandedDeviceList, setExpandedDeviceList] = useState<string | null>(
+		null,
+	);
+	const showAllDevices = expandedDeviceList === deviceListKey;
 
 	const { data: release, isLoading: releaseLoading } = useGetRelease(releaseId);
 
@@ -161,9 +209,24 @@ const DeploymentStatusPage = () => {
 		});
 
 	const { data: devices = [], queryKey: devicesQueryKey } =
-		useApiGetDeploymentDevices(releaseId, {
+		useApiGetDeploymentDevices(releaseId, undefined, {
 			query: { refetchInterval: 5000 },
 		});
+
+	const showingRolloutWave = selectedWave !== null && selectedWave > 0;
+	const waveDevices = useApiGetDeploymentDevices(
+		releaseId,
+		{ wave: selectedWave ?? undefined },
+		{ query: { enabled: showingRolloutWave, refetchInterval: 5000 } },
+	);
+	const visibleDevices = showingRolloutWave
+		? (waveDevices.data ?? [])
+		: devices;
+	const deviceListTitle = showingRolloutWave
+		? `Wave ${selectedWave} Devices`
+		: release?.release_candidate
+			? "Deployment Devices"
+			: "Canary Devices";
 
 	const { data: serviceHealth = [] } = useDeploymentServiceHealth(releaseId);
 
@@ -275,31 +338,6 @@ const DeploymentStatusPage = () => {
 		},
 	});
 
-	const getDeviceStatus = (device: DeploymentDeviceWithStatus) => {
-		if (device.release_id === device.target_release_id) {
-			return {
-				status: "updated",
-				label: "Updated",
-				color: "text-green-700 bg-green-100 border-green-200",
-			};
-		}
-		if (
-			device.last_ping &&
-			moment(device.last_ping).isAfter(moment().subtract(3, "minutes"))
-		) {
-			return {
-				status: "updating",
-				label: "Updating...",
-				color: "text-blue-700 bg-blue-100 border-blue-200",
-			};
-		}
-		return {
-			status: "pending",
-			label: "Pending",
-			color: "text-gray-700 bg-gray-100 border-gray-200",
-		};
-	};
-
 	const getStatusIcon = (status: Deployment["status"]) => {
 		switch (status) {
 			case "InProgress":
@@ -362,32 +400,34 @@ const DeploymentStatusPage = () => {
 	}
 
 	return (
-		<div className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-			<div className="flex items-center space-x-4">
+		<div className="w-full min-h-0 flex-1 overflow-y-auto space-y-5 px-4 py-6 sm:px-6 lg:px-8">
+			<div className="flex items-center">
 				<Link
 					to={`/releases/${releaseId}`}
-					className="flex items-center space-x-2 text-gray-600 hover:text-gray-900 transition-colors"
+					className="inline-flex items-center gap-2 text-sm text-gray-500 transition-colors hover:text-gray-900"
 				>
 					<ArrowLeft className="w-4 h-4" />
 					<span className="text-sm font-medium">Back to Release</span>
 				</Link>
 			</div>
 
-			<div className="bg-white rounded-lg border border-gray-200 p-6">
-				<div className="flex items-start justify-between mb-6">
-					<div>
-						<h1 className="text-2xl font-bold text-gray-900 mb-2">
+			<div className="rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+				<div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+					<div className="min-w-0">
+						<h1 className="text-xl font-semibold text-gray-900">
 							Deploying Release v{release.version}
 						</h1>
-						<div className="flex items-center space-x-4 text-sm text-gray-600">
-							<span>{release.distribution_name}</span>
-							<span className="px-2 py-1 text-xs font-medium bg-gray-100 text-gray-700 rounded-full">
+						<div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-gray-500">
+							<span className="font-medium text-gray-700">
+								{release.distribution_name}
+							</span>
+							<span className="rounded-full bg-gray-100 px-2 py-0.5 text-xs font-medium text-gray-600">
 								{release.distribution_architecture.toUpperCase()}
 							</span>
 						</div>
 					</div>
 					{deployment && (
-						<div className="flex items-center space-x-2">
+						<div className="flex items-center gap-2">
 							{getStatusIcon(deployment.status)}
 							<span
 								className={`px-3 py-1 text-sm font-semibold rounded-full border ${getStatusColor(deployment.status)}`}
@@ -400,7 +440,7 @@ const DeploymentStatusPage = () => {
 
 				{deployment && (
 					<>
-						<div className="mb-6 flex items-center space-x-6 text-sm text-gray-600">
+						<div className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-gray-500">
 							<div className="flex items-center space-x-2">
 								<Clock className="w-4 h-4" />
 								<span>
@@ -430,7 +470,7 @@ const DeploymentStatusPage = () => {
 							)}
 						</div>
 
-						<div className="space-y-4">
+						<div className="space-y-5">
 							<div
 								className={`border rounded-lg p-4 ${
 									deployment.status === "InProgress"
@@ -555,7 +595,7 @@ const DeploymentStatusPage = () => {
 																</Button>
 															</div>
 														</div>
-													) : (
+													) : release.yanked ? null : (
 														<div className="mt-4">
 															<Button
 																loading={confirmFullRolloutHook.isPending}
@@ -620,7 +660,7 @@ const DeploymentStatusPage = () => {
 							{deployment.status === "InProgress" &&
 								!isCanaryComplete() &&
 								!release.release_candidate && (
-									<div className="border border-gray-200 bg-gray-50 rounded-lg p-4">
+									<div className="rounded-lg border border-gray-200 bg-gray-50 p-4">
 										<div className="flex items-center space-x-2 mb-3">
 											<Clock className="w-5 h-5 text-gray-600" />
 											<h3 className="font-semibold text-gray-900">
@@ -634,8 +674,21 @@ const DeploymentStatusPage = () => {
 									</div>
 								)}
 							{deployment.status === "Done" && (
-								<StaggeredRolloutProgress releaseId={releaseId} />
+								<StaggeredRolloutProgress
+									releaseId={releaseId}
+									readOnly={release.yanked}
+								/>
 							)}
+							<DeploymentWaves
+								releaseId={releaseId}
+								releaseCandidate={release.release_candidate}
+								selectedWave={selectedWave}
+								onSelectWave={(wave) =>
+									setWaveSelection(
+										wave === selectedWave ? null : { releaseId, wave },
+									)
+								}
+							/>
 						</div>
 
 						{deployment.status === "InProgress" && (
@@ -652,140 +705,191 @@ const DeploymentStatusPage = () => {
 							</div>
 						)}
 
-						{devices.length > 0 && (
-							<div className="mt-6">
-								<div className="flex items-center space-x-2 mb-4">
-									<Monitor className="w-5 h-5 text-gray-700" />
-									<h3 className="font-semibold text-gray-900">
-										Deployment Devices ({devices.length})
-									</h3>
-								</div>
-								<div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
-									<table className="min-w-full divide-y divide-gray-200">
-										<thead className="bg-gray-50">
-											<tr>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Serial Number
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Labels
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Status
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Services
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Last Ping
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Added
-												</th>
-											</tr>
-										</thead>
-										<tbody className="bg-white divide-y divide-gray-200">
-											{devices.map((device) => {
-												const deviceStatus = getDeviceStatus(device);
-												return (
-													<tr
-														key={device.device_id}
-														className="hover:bg-gray-50"
-													>
-														<td className="px-4 py-3 text-sm font-mono text-gray-900">
-															{device.serial_number}
-														</td>
-														<td className="px-4 py-3 text-sm">
-															{device.labels &&
-															Object.keys(device.labels).length > 0 ? (
-																<div className="flex flex-wrap gap-1">
-																	{Object.entries(device.labels).map(
-																		([key, value]) => (
-																			<code
-																				key={key}
-																				className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
-																			>
-																				{key}={value}
-																			</code>
-																		),
-																	)}
-																</div>
-															) : (
-																<span className="text-xs text-gray-400">-</span>
-															)}
-														</td>
-														<td className="px-4 py-3 text-sm">
-															<span
-																className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
-															>
-																{deviceStatus.status === "updated" && (
-																	<CheckCircle2 className="w-3 h-3 mr-1" />
-																)}
-																{deviceStatus.status === "updating" && (
-																	<Loader2 className="w-3 h-3 mr-1 animate-spin" />
-																)}
-																{deviceStatus.status === "pending" && (
-																	<Clock className="w-3 h-3 mr-1" />
-																)}
-																{deviceStatus.label}
-															</span>
-														</td>
-														<td className="px-4 py-3 text-sm">
-															{(() => {
-																const health =
-																	serviceHealthByDevice[device.device_id];
-																if (!health || health.length === 0)
-																	return (
-																		<span className="text-xs text-gray-400">
-																			--
-																		</span>
-																	);
-																return (
-																	<div className="flex flex-wrap gap-1">
-																		{health.map((sh) => {
-																			const isHealthy =
-																				sh.active_state === "active";
-																			return (
-																				<span
-																					key={sh.release_service_id}
-																					className={`inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium ${
-																						isHealthy
-																							? "bg-green-100 text-green-700"
-																							: "bg-red-100 text-red-700"
-																					}`}
-																					title={`${sh.service_name}: ${sh.active_state}, restarts: ${sh.n_restarts}`}
-																				>
-																					{sh.service_name}
-																					{sh.n_restarts > 0 && (
-																						<span className="ml-1 opacity-75">
-																							({sh.n_restarts})
-																						</span>
-																					)}
-																				</span>
-																			);
-																		})}
-																	</div>
-																);
-															})()}
-														</td>
-														<td className="px-4 py-3 text-sm text-gray-600">
-															{device.last_ping ? (
-																<RelativeTime date={device.last_ping} />
-															) : (
-																"Never"
-															)}
-														</td>
-														<td className="px-4 py-3 text-sm text-gray-600">
-															<RelativeTime date={device.added_at} />
-														</td>
-													</tr>
-												);
-											})}
-										</tbody>
-									</table>
-								</div>
+						<div
+							id="deployment-device-list"
+							hidden={selectedWave === null && devices.length === 0}
+							className="mt-6 overflow-hidden rounded-xl border border-gray-200 bg-white"
+						>
+							<div className="flex items-center gap-2 border-b border-gray-100 px-4 py-3">
+								<Monitor className="w-5 h-5 text-gray-700" />
+								<h3 className="font-semibold text-gray-900">
+									{deviceListTitle} ({visibleDevices.length})
+								</h3>
+								{selectedWave !== null && (
+									<button
+										type="button"
+										className="ml-auto text-sm text-blue-700 hover:underline"
+										onClick={() => setWaveSelection(null)}
+									>
+										Clear selection
+									</button>
+								)}
 							</div>
-						)}
+							{visibleDevices.length === 0 ? (
+								<output className="block px-4 py-3 text-sm text-gray-600">
+									{showingRolloutWave && waveDevices.isPending
+										? "Loading devices…"
+										: showingRolloutWave && waveDevices.isError
+											? "Could not load wave devices."
+											: "No devices in this wave."}
+								</output>
+							) : (
+								<>
+									<div className="overflow-x-auto">
+										<table className="min-w-full divide-y divide-gray-200">
+											<thead className="bg-gray-50">
+												<tr>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Serial Number
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Labels
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Status
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Services
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Last Ping
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Added
+													</th>
+												</tr>
+											</thead>
+											<tbody className="bg-white divide-y divide-gray-200">
+												{(showAllDevices
+													? visibleDevices
+													: visibleDevices.slice(0, DEVICE_LIST_LIMIT)
+												).map((device) => {
+													const deviceStatus = DEVICE_STATUS[device.state];
+													return (
+														<tr
+															key={device.device_id}
+															className="cursor-pointer hover:bg-gray-50"
+															onClick={() =>
+																navigate(`/devices/${device.serial_number}`)
+															}
+														>
+															<td className="px-4 py-3 text-sm font-mono text-gray-900">
+																<Link
+																	to={`/devices/${device.serial_number}`}
+																	className="hover:text-blue-700 hover:underline"
+																	onClick={(event) => event.stopPropagation()}
+																>
+																	{device.serial_number}
+																</Link>
+															</td>
+															<td className="px-4 py-3 text-sm">
+																{device.labels &&
+																Object.keys(device.labels).length > 0 ? (
+																	<div className="flex flex-wrap gap-1">
+																		{Object.entries(device.labels)
+																			.sort(([a], [b]) => a.localeCompare(b))
+																			.map(([key, value]) => (
+																				<code
+																					key={key}
+																					className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
+																				>
+																					{key}={value}
+																				</code>
+																			))}
+																	</div>
+																) : (
+																	<span className="text-xs text-gray-400">
+																		-
+																	</span>
+																)}
+															</td>
+															<td className="px-4 py-3 text-sm">
+																<span
+																	className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
+																>
+																	{device.state === "updated" && (
+																		<CheckCircle2 className="w-3 h-3 mr-1" />
+																	)}
+																	{device.state === "updating" && (
+																		<Loader2 className="w-3 h-3 mr-1 animate-spin" />
+																	)}
+																	{device.state === "scheduled" && (
+																		<Clock className="w-3 h-3 mr-1" />
+																	)}
+																	{deviceStatus.label}
+																</span>
+															</td>
+															<td className="px-4 py-3 text-sm">
+																{(() => {
+																	const health =
+																		serviceHealthByDevice[device.device_id];
+																	if (!health || health.length === 0)
+																		return (
+																			<span className="text-xs text-gray-400">
+																				--
+																			</span>
+																		);
+																	return (
+																		<div className="flex flex-wrap gap-1">
+																			{health.map((sh) => {
+																				const isHealthy =
+																					sh.active_state === "active";
+																				return (
+																					<span
+																						key={sh.release_service_id}
+																						className={`inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium ${
+																							isHealthy
+																								? "bg-green-100 text-green-700"
+																								: "bg-red-100 text-red-700"
+																						}`}
+																						title={`${sh.service_name}: ${sh.active_state}, restarts: ${sh.n_restarts}`}
+																					>
+																						{sh.service_name}
+																						{sh.n_restarts > 0 && (
+																							<span className="ml-1 opacity-75">
+																								({sh.n_restarts})
+																							</span>
+																						)}
+																					</span>
+																				);
+																			})}
+																		</div>
+																	);
+																})()}
+															</td>
+															<td className="px-4 py-3 text-sm text-gray-600">
+																{device.last_ping ? (
+																	<RelativeTime date={device.last_ping} />
+																) : (
+																	"Never"
+																)}
+															</td>
+															<td className="px-4 py-3 text-sm text-gray-600">
+																<RelativeTime date={device.added_at} />
+															</td>
+														</tr>
+													);
+												})}
+											</tbody>
+										</table>
+									</div>
+									{!showAllDevices &&
+										visibleDevices.length > DEVICE_LIST_LIMIT && (
+											<div className="flex items-center gap-3 border-t border-gray-100 px-4 py-3 text-sm text-gray-600">
+												Showing {DEVICE_LIST_LIMIT} of {visibleDevices.length}{" "}
+												devices.
+												<button
+													type="button"
+													className="text-blue-700 hover:underline"
+													onClick={() => setExpandedDeviceList(deviceListKey)}
+												>
+													Show all
+												</button>
+											</div>
+										)}
+								</>
+							)}
+						</div>
 					</>
 				)}
 
