@@ -341,6 +341,7 @@ async fn start_main_server(
     // An unreachable device cannot report its own absence, so downtime has to be
     // inferred by polling for silence. Runs on its own task, off the request path.
     device::spawn_downtime_sweeper(state.pg_pool.clone());
+    deployment::spawn_completion_sweeper(state.pg_pool.clone());
 
     // Staged device files are removed within the hour; S3 lifecycle rules only
     // go down to a day, so the real cleanup has to run here.
@@ -510,6 +511,7 @@ async fn start_main_server(
         .routes(routes!(deployment::route::api_finish_now))
         .routes(routes!(deployment::route::api_get_rollout_progress))
         .routes(routes!(deployment::route::api_get_deployment_waves))
+        .routes(routes!(deployment::route::api_get_distribution_deployments))
         .routes(routes!(
             deployment::route::api_get_deployment_service_health
         ))

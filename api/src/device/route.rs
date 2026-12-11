@@ -30,7 +30,7 @@ use smith::utils::schema;
 use smith::utils::schema::SafeCommandRequest;
 use sqlx::types::Json as SqlxJson;
 use sqlx::types::chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use tracing::{error, warn};
 use utoipa::IntoParams;
 
@@ -79,7 +79,7 @@ pub async fn get_device(
             d.intent_version,
             d.observed_intent_version,
             d.network_conditions,
-            COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
+            COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<BTreeMap<String, String>>"
         FROM device d
         LEFT JOIN device_label dl ON dl.device_id = d.id
         LEFT JOIN label l ON l.id = dl.label_id
@@ -333,7 +333,7 @@ pub async fn get_devices(
                     WHERE dl.device_id = d.id
                 ),
                 '{}'::jsonb
-            ) as "labels!: SqlxJson<HashMap<String, String>>",
+            ) as "labels!: SqlxJson<BTreeMap<String, String>>",
             matched.total_count as "total_count!"
         FROM matched
         JOIN device d ON d.id = matched.id
@@ -2239,7 +2239,7 @@ pub async fn load_device_info(
         d.intent_version,
         d.observed_intent_version,
         d.network_conditions,
-        COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
+        COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<BTreeMap<String, String>>"
         FROM device d
         LEFT JOIN ip_address ip ON d.ip_address_id = ip.id
         LEFT JOIN modem m ON d.modem_id = m.id

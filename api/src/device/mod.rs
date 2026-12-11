@@ -7,7 +7,7 @@ use smith::utils::schema::{DeviceRegistration, DeviceRegistrationResponse};
 use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::types::{Json as SqlxJson, chrono, ipnetwork};
 use sqlx::{PgConnection, PgPool};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::Duration;
 use thiserror::Error;
@@ -53,8 +53,8 @@ mod as_device_id_tests {
 pub struct RawDevice {
     pub id: i32,
     pub serial_number: String,
-    #[schema(value_type = HashMap<String, String>)]
-    pub labels: SqlxJson<HashMap<String, String>>,
+    #[schema(value_type = BTreeMap<String, String>)]
+    pub labels: SqlxJson<BTreeMap<String, String>>,
     pub last_ping: Option<DateTime<Utc>>,
     pub wifi_mac: Option<String>,
     pub modified_on: DateTime<Utc>,

@@ -16,8 +16,9 @@ const wavePhase = (wave: DeploymentWave, now: number): WavePhase => {
 	// A wave whose devices all moved elsewhere has nobody left to wait for.
 	if (new Date(wave.opens_at).getTime() > now && wave.scheduled > 0)
 		return "scheduled";
-	// Superseded devices left this deployment, so they no longer hold a wave open.
-	return wave.updated + wave.superseded >= wave.total
+	// Superseded devices left this deployment and timed out ones were given up
+	// on, so neither holds a wave open.
+	return wave.updated + wave.superseded + wave.timed_out >= wave.total
 		? "complete"
 		: "in-progress";
 };
@@ -49,6 +50,12 @@ const SEGMENTS = [
 		dot: "bg-blue-500",
 	},
 	{
+		key: "timedOut",
+		label: "Timed out",
+		bar: "bg-amber-600",
+		dot: "bg-amber-600",
+	},
+	{
 		key: "offline",
 		label: "Offline",
 		bar: "bg-amber-400",
@@ -76,6 +83,7 @@ const segmentCounts = (wave: DeploymentWave): Record<SegmentKey, number> => {
 		healthy: wave.updated - unhealthy,
 		unhealthy,
 		updating: wave.updating,
+		timedOut: wave.timed_out,
 		offline: wave.offline,
 		scheduled: wave.scheduled,
 		superseded: wave.superseded,
@@ -149,6 +157,11 @@ const WaveRow = ({
 					{counts.unhealthy > 0 && (
 						<span className="px-1.5 py-0.5 rounded text-xs font-medium bg-red-100 text-red-700">
 							{counts.unhealthy} unhealthy
+						</span>
+					)}
+					{wave.timed_out > 0 && (
+						<span className="px-1.5 py-0.5 rounded text-xs font-medium bg-amber-200 text-amber-900">
+							{wave.timed_out} timed out
 						</span>
 					)}
 					{wave.offline > 0 && (

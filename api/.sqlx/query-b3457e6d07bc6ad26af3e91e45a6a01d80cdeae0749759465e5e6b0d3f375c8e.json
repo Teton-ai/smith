@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE deployment SET status = 'done', updated_at = NOW()\n             WHERE release_id = $1\n             RETURNING id, release_id, status AS \"status!: DeploymentStatus\", updated_at, created_at",
+  "query": "\n        INSERT INTO deployment (release_id, status, times_out_at)\n        VALUES ($1, 'in_progress', CASE WHEN $2 THEN NOW() + make_interval(mins => $3) END)\n        ON CONFLICT (release_id) DO UPDATE\n            SET status = 'in_progress', confirmed_at = NULL, times_out_at = EXCLUDED.times_out_at,\n                created_at = NOW(), updated_at = NOW()\n            WHERE deployment.status <> 'in_progress'\n        RETURNING id, release_id, status AS \"status!: DeploymentStatus\", confirmed_at, times_out_at, updated_at, created_at\n        ",
   "describe": {
     "columns": [
       {
@@ -32,17 +32,29 @@
       },
       {
         "ordinal": 3,
-        "name": "updated_at",
+        "name": "confirmed_at",
         "type_info": "Timestamptz"
       },
       {
         "ordinal": 4,
+        "name": "times_out_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
         "name": "created_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
       "Left": [
+        "Int4",
+        "Bool",
         "Int4"
       ]
     },
@@ -50,9 +62,11 @@
       false,
       false,
       false,
+      true,
+      true,
       false,
       false
     ]
   },
-  "hash": "1f948df5c20f6fa22be3ab08588bf1883bef9ba7f1934b76f077002b4c5bb44f"
+  "hash": "b3457e6d07bc6ad26af3e91e45a6a01d80cdeae0749759465e5e6b0d3f375c8e"
 }

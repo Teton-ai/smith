@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use models::deployment::Deployment;
@@ -43,6 +43,14 @@ pub fn bucket_for_rank(rank: usize, device_count: usize) -> usize {
 /// Minutes between the first and the last bucket opening.
 pub fn stagger_window_minutes(device_count: usize) -> i32 {
     bucket_count(device_count).saturating_sub(1) as i32 * STAGGER_INTERVAL_MINUTES
+}
+
+/// A rollout times out twice its stagger window after it starts, so a device
+/// whose wave opened last still has time to update, and never sooner than this.
+pub const ROLLOUT_MIN_TIMEOUT_MINUTES: i32 = 60;
+
+pub fn rollout_timeout_minutes(window_minutes: i32) -> i32 {
+    (window_minutes * 2).max(ROLLOUT_MIN_TIMEOUT_MINUTES)
 }
 
 /// Deploy to Selected: the stagger window for `device_count` distinct devices,
@@ -256,6 +264,8 @@ pub enum DeploymentDeviceState {
     Offline,
     /// Allowed to move and online, but not on the release yet.
     Updating,
+    /// Hadn't updated when the deployment completed. Frozen from then on.
+    TimedOut,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
@@ -268,8 +278,8 @@ pub struct DeploymentDeviceWithStatus {
     pub added_at: chrono::DateTime<chrono::Utc>,
     /// The same state the wave summary counts.
     pub state: DeploymentDeviceState,
-    #[schema(value_type = HashMap<String, String>)]
-    pub labels: SqlxJson<HashMap<String, String>>,
+    #[schema(value_type = BTreeMap<String, String>)]
+    pub labels: SqlxJson<BTreeMap<String, String>>,
 }
 
 pub async fn get_deployment(
@@ -279,13 +289,32 @@ pub async fn get_deployment(
     Ok(sqlx::query_as!(
         Deployment,
         r#"
-            SELECT id, release_id, status AS "status!: DeploymentStatus", updated_at, created_at
+            SELECT id, release_id, status AS "status!: DeploymentStatus", confirmed_at, times_out_at, updated_at, created_at
             FROM deployment WHERE release_id = $1
             "#,
         release_id
     )
     .fetch_optional(pg_pool)
     .await?)
+}
+
+/// Deployments of every release in a distribution.
+pub async fn get_distribution_deployments(
+    distribution_id: i32,
+    pg_pool: &PgPool,
+) -> sqlx::Result<Vec<Deployment>> {
+    sqlx::query_as!(
+        Deployment,
+        r#"SELECT dep.id, dep.release_id, dep.status AS "status!: DeploymentStatus",
+                  dep.confirmed_at, dep.times_out_at, dep.updated_at, dep.created_at
+           FROM deployment dep
+           JOIN release r ON r.id = dep.release_id
+           WHERE r.distribution_id = $1
+           ORDER BY dep.created_at DESC"#,
+        distribution_id
+    )
+    .fetch_all(pg_pool)
+    .await
 }
 
 pub async fn new_deployment(
@@ -322,14 +351,18 @@ pub async fn new_deployment(
     let deployment = sqlx::query_as!(
         Deployment,
         r#"
-        INSERT INTO deployment (release_id, status)
-        VALUES ($1, 'in_progress')
+        INSERT INTO deployment (release_id, status, times_out_at)
+        VALUES ($1, 'in_progress', CASE WHEN $2 THEN NOW() + make_interval(mins => $3) END)
         ON CONFLICT (release_id) DO UPDATE
-            SET status = 'in_progress', created_at = NOW(), updated_at = NOW()
+            SET status = 'in_progress', confirmed_at = NULL, times_out_at = EXCLUDED.times_out_at,
+                created_at = NOW(), updated_at = NOW()
             WHERE deployment.status <> 'in_progress'
-        RETURNING id, release_id, status AS "status!: DeploymentStatus", updated_at, created_at
+        RETURNING id, release_id, status AS "status!: DeploymentStatus", confirmed_at, times_out_at, updated_at, created_at
         "#,
-        release_id
+        release_id,
+        // A release candidate has no confirmation: its devices move right away.
+        release.release_candidate,
+        rollout_timeout_minutes(0)
     )
     .fetch_optional(&mut *tx)
     .await?;
@@ -527,7 +560,7 @@ pub async fn confirm_full_rollout(
     // Row lock so two confirms racing each other cannot both retarget the fleet.
     let deployment = sqlx::query_as!(
         Deployment,
-        r#"SELECT id, release_id, status AS "status!: DeploymentStatus", updated_at, created_at
+        r#"SELECT id, release_id, status AS "status!: DeploymentStatus", confirmed_at, times_out_at, updated_at, created_at
            FROM deployment WHERE release_id = $1 FOR UPDATE"#,
         release_id
     )
@@ -536,6 +569,7 @@ pub async fn confirm_full_rollout(
 
     match deployment.status {
         DeploymentStatus::Done => return Ok(deployment),
+        DeploymentStatus::InProgress if deployment.confirmed_at.is_some() => return Ok(deployment),
         DeploymentStatus::InProgress => {}
         DeploymentStatus::Failed | DeploymentStatus::Canceled => {
             return Err(ApiError::bad_request(format!(
@@ -630,16 +664,6 @@ pub async fn confirm_full_rollout(
         }
     }
 
-    let updated_deployment = sqlx::query_as!(
-            Deployment,
-            "UPDATE deployment SET status = 'done', updated_at = NOW()
-             WHERE release_id = $1
-             RETURNING id, release_id, status AS \"status!: DeploymentStatus\", updated_at, created_at",
-            release_id
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-
     // Devices that do not follow latest stay where they are: a fleet-wide
     // rollout must never move a pinned device. The rows stay locked until the
     // retarget so a concurrent pin is either seen here or waits for us, and the
@@ -658,6 +682,19 @@ pub async fn confirm_full_rollout(
 
     let outcome = stagger_retarget(&mut tx, release_id, &follower_ids).await?;
     let device_count = outcome.retargeted;
+
+    // The deployment stays in progress until its rollout completes.
+    let updated_deployment = sqlx::query_as!(
+        Deployment,
+        r#"UPDATE deployment
+           SET confirmed_at = NOW(), times_out_at = NOW() + make_interval(mins => $2), updated_at = NOW()
+           WHERE id = $1
+           RETURNING id, release_id, status AS "status!: DeploymentStatus", confirmed_at, times_out_at, updated_at, created_at"#,
+        deployment.id,
+        rollout_timeout_minutes(outcome.window_minutes)
+    )
+    .fetch_one(&mut *tx)
+    .await?;
 
     sqlx::query!(
         "INSERT INTO deployment_devices (deployment_id, device_id, wave, opens_at)
@@ -720,6 +757,59 @@ pub async fn confirm_full_rollout(
     }
 
     Ok(updated_deployment)
+}
+
+const COMPLETION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Completes rollouts with nothing left to wait for: none of their devices is
+/// waiting for its wave or online without the release yet. Offline devices
+/// don't hold a rollout open, and at its timeout it completes regardless.
+/// Devices still heading to the release are marked timed out, which freezes
+/// the result. A stable release's rollout starts at its confirmation.
+pub async fn complete_finished_deployments(pg_pool: &PgPool) -> sqlx::Result<Vec<i32>> {
+    sqlx::query_scalar!(
+        r#"WITH completed AS (
+            UPDATE deployment dep SET status = 'done', updated_at = NOW()
+            FROM release r
+            WHERE r.id = dep.release_id
+              AND dep.status = 'in_progress'
+              AND (r.release_candidate OR dep.confirmed_at IS NOT NULL)
+              AND (dep.times_out_at <= NOW() OR NOT EXISTS (
+                  SELECT 1 FROM deployment_device_state ds
+                  WHERE ds.deployment_id = dep.id AND ds.state IN ('scheduled', 'updating')
+              ))
+            RETURNING dep.id, dep.release_id
+        ), timed_out AS (
+            UPDATE deployment_devices dd SET timed_out = true
+            FROM completed c, deployment_device_state ds
+            WHERE dd.deployment_id = c.id
+              AND ds.deployment_id = dd.deployment_id
+              AND ds.device_id = dd.device_id
+              AND ds.state IN ('scheduled', 'updating', 'offline')
+        )
+        SELECT release_id AS "release_id!" FROM completed"#
+    )
+    .fetch_all(pg_pool)
+    .await
+}
+
+/// Completion depends on device check-ins, retargets from anywhere in the API
+/// and the clock, so it is swept rather than triggered by each of them.
+pub fn spawn_completion_sweeper(pool: PgPool) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(COMPLETION_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match complete_finished_deployments(&pool).await {
+                Ok(release_ids) if !release_ids.is_empty() => {
+                    tracing::info!(?release_ids, "Completed deployments")
+                }
+                Ok(_) => {}
+                Err(err) => tracing::error!("Failed to complete deployments: {err}"),
+            }
+        }
+    });
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
@@ -1030,6 +1120,8 @@ pub struct DeploymentWave {
     pub updating: i64,
     pub offline: i64,
     pub superseded: i64,
+    /// Hadn't updated when the deployment completed. Frozen from then on.
+    pub timed_out: i64,
     /// Devices currently on the release whose watchdog services are failing.
     pub unhealthy: i64,
 }
@@ -1071,6 +1163,7 @@ pub async fn get_deployment_waves(
             COUNT(*) FILTER (WHERE state = 'updating') AS "updating!",
             COUNT(*) FILTER (WHERE state = 'offline') AS "offline!",
             COUNT(*) FILTER (WHERE state = 'superseded') AS "superseded!",
+            COUNT(*) FILTER (WHERE state = 'timed_out') AS "timed_out!",
             COUNT(*) FILTER (WHERE unhealthy) AS "unhealthy!"
         FROM states
         GROUP BY wave
@@ -1108,7 +1201,7 @@ pub async fn get_devices_in_deployment(
                 d.last_ping,
                 dd.created_at AS added_at,
                 ds.state AS "state!: DeploymentDeviceState",
-                COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
+                COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<BTreeMap<String, String>>"
             FROM deployment_devices dd
             JOIN deployment_device_state ds
                 ON ds.deployment_id = dd.deployment_id AND ds.device_id = dd.device_id
@@ -1548,7 +1641,8 @@ pub(crate) mod tests {
                     wave.superseded,
                     wave.scheduled,
                     wave.offline,
-                    wave.updating
+                    wave.updating,
+                    wave.timed_out,
                 ],
                 [
                     devices.len() as i64,
@@ -1557,6 +1651,7 @@ pub(crate) mod tests {
                     count(DeploymentDeviceState::Scheduled),
                     count(DeploymentDeviceState::Offline),
                     count(DeploymentDeviceState::Updating),
+                    count(DeploymentDeviceState::TimedOut),
                 ],
                 "wave {} summary and device list disagree",
                 wave.wave
@@ -1663,6 +1758,92 @@ pub(crate) mod tests {
         assert_eq!(total_updated, 1);
         assert_eq!(total_superseded, 1);
         assert_waves_match_device_lists(target, &pool).await?;
+        Ok(())
+    }
+
+    /// Canary + one online and one offline follower, confirmed and with every
+    /// wave opened.
+    async fn confirmed_rollout(pool: &PgPool) -> anyhow::Result<(i32, i32, i32)> {
+        let state = crate::State::test_state(pool.clone())?;
+        let [base, target] = insert_releases(pool).await?;
+        sqlx::query("UPDATE release SET draft = false WHERE id = ANY($1)")
+            .bind(&[base, target][..])
+            .execute(pool)
+            .await?;
+        let devices = insert_devices(pool, 3, Some(base)).await?;
+        let [canary, online, offline] = [devices[0], devices[1], devices[2]];
+        sqlx::query(
+            "UPDATE device
+             SET target_release_id = release_id,
+                 follow_latest = true,
+                 last_ping = CASE WHEN id = $1 THEN NOW() - INTERVAL '10 minutes' ELSE NOW() END",
+        )
+        .bind(offline)
+        .execute(pool)
+        .await?;
+        // Only one online device left over to pick as the canary.
+        sqlx::query("UPDATE device SET last_ping = NOW() - INTERVAL '10 minutes' WHERE id = $1")
+            .bind(online)
+            .execute(pool)
+            .await?;
+        new_deployment(target, None, pool, state.config, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        crate::device::save_release_id(canary, Some(target), pool).await?;
+        sqlx::query("UPDATE device SET last_ping = NOW() WHERE id = $1")
+            .bind(online)
+            .execute(pool)
+            .await?;
+
+        assert!(
+            complete_finished_deployments(pool).await?.is_empty(),
+            "an unconfirmed rollout waits for its confirmation"
+        );
+        let deployment = confirm_full_rollout(target, pool, state.config, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert_eq!(deployment.status, DeploymentStatus::InProgress);
+        assert!(deployment.confirmed_at.is_some());
+        release_waiting_devices(target, pool).await?;
+        Ok((target, online, offline))
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs disposable Postgres; run with --test-threads=1"]
+    async fn rollout_completes_without_waiting_for_offline_devices(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let (target, online, offline) = confirmed_rollout(&pool).await?;
+        assert!(
+            complete_finished_deployments(&pool).await?.is_empty(),
+            "an online device is still updating"
+        );
+
+        crate::device::save_release_id(online, Some(target), &pool).await?;
+        assert_eq!(complete_finished_deployments(&pool).await?, vec![target]);
+
+        // The offline device timed out, and stays so after it updates late.
+        crate::device::save_release_id(offline, Some(target), &pool).await?;
+        let waves = get_deployment_waves(target, &pool).await?;
+        let timed_out: i64 = waves.iter().map(|w| w.timed_out).sum();
+        let updated: i64 = waves.iter().map(|w| w.updated).sum();
+        assert_eq!((timed_out, updated), (1, 2));
+        assert_waves_match_device_lists(target, &pool).await?;
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs disposable Postgres; run with --test-threads=1"]
+    async fn rollout_completes_at_its_timeout(pool: PgPool) -> anyhow::Result<()> {
+        let (target, _, _) = confirmed_rollout(&pool).await?;
+        sqlx::query("UPDATE deployment SET times_out_at = NOW() WHERE release_id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await?;
+        assert_eq!(complete_finished_deployments(&pool).await?, vec![target]);
+        let waves = get_deployment_waves(target, &pool).await?;
+        let timed_out: i64 = waves.iter().map(|w| w.timed_out).sum();
+        assert_eq!(timed_out, 2, "the online and offline followers");
         Ok(())
     }
 }
