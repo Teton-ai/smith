@@ -176,6 +176,8 @@ const DEVICE_STATUS: Record<
 	},
 };
 
+const DEVICE_LIST_LIMIT = 25;
+
 const DeploymentStatusPage = () => {
 	const params = useParams();
 	const navigate = useNavigate();
@@ -191,6 +193,13 @@ const DeploymentStatusPage = () => {
 	} | null>(null);
 	const selectedWave =
 		waveSelection?.releaseId === releaseId ? waveSelection.wave : null;
+	// Waves of a large fleet hold hundreds of devices, so lists start short.
+	// Keyed by the list shown, so switching waves collapses it again.
+	const deviceListKey = `${releaseId}:${selectedWave}`;
+	const [expandedDeviceList, setExpandedDeviceList] = useState<string | null>(
+		null,
+	);
+	const showAllDevices = expandedDeviceList === deviceListKey;
 
 	const { data: release, isLoading: releaseLoading } = useGetRelease(releaseId);
 
@@ -725,139 +734,160 @@ const DeploymentStatusPage = () => {
 											: "No devices in this wave."}
 								</output>
 							) : (
-								<div className="overflow-x-auto">
-									<table className="min-w-full divide-y divide-gray-200">
-										<thead className="bg-gray-50">
-											<tr>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Serial Number
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Labels
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Status
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Services
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Last Ping
-												</th>
-												<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
-													Added
-												</th>
-											</tr>
-										</thead>
-										<tbody className="bg-white divide-y divide-gray-200">
-											{visibleDevices.map((device) => {
-												const deviceStatus = DEVICE_STATUS[device.state];
-												return (
-													<tr
-														key={device.device_id}
-														className="cursor-pointer hover:bg-gray-50"
-														onClick={() =>
-															navigate(`/devices/${device.serial_number}`)
-														}
-													>
-														<td className="px-4 py-3 text-sm font-mono text-gray-900">
-															<Link
-																to={`/devices/${device.serial_number}`}
-																className="hover:text-blue-700 hover:underline"
-																onClick={(event) => event.stopPropagation()}
-															>
-																{device.serial_number}
-															</Link>
-														</td>
-														<td className="px-4 py-3 text-sm">
-															{device.labels &&
-															Object.keys(device.labels).length > 0 ? (
-																<div className="flex flex-wrap gap-1">
-																	{Object.entries(device.labels)
-																		.sort(([a], [b]) => a.localeCompare(b))
-																		.map(([key, value]) => (
-																			<code
-																				key={key}
-																				className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
-																			>
-																				{key}={value}
-																			</code>
-																		))}
-																</div>
-															) : (
-																<span className="text-xs text-gray-400">-</span>
-															)}
-														</td>
-														<td className="px-4 py-3 text-sm">
-															<span
-																className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
-															>
-																{device.state === "updated" && (
-																	<CheckCircle2 className="w-3 h-3 mr-1" />
-																)}
-																{device.state === "updating" && (
-																	<Loader2 className="w-3 h-3 mr-1 animate-spin" />
-																)}
-																{device.state === "scheduled" && (
-																	<Clock className="w-3 h-3 mr-1" />
-																)}
-																{deviceStatus.label}
-															</span>
-														</td>
-														<td className="px-4 py-3 text-sm">
-															{(() => {
-																const health =
-																	serviceHealthByDevice[device.device_id];
-																if (!health || health.length === 0)
-																	return (
-																		<span className="text-xs text-gray-400">
-																			--
-																		</span>
-																	);
-																return (
+								<>
+									<div className="overflow-x-auto">
+										<table className="min-w-full divide-y divide-gray-200">
+											<thead className="bg-gray-50">
+												<tr>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Serial Number
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Labels
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Status
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Services
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Last Ping
+													</th>
+													<th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+														Added
+													</th>
+												</tr>
+											</thead>
+											<tbody className="bg-white divide-y divide-gray-200">
+												{(showAllDevices
+													? visibleDevices
+													: visibleDevices.slice(0, DEVICE_LIST_LIMIT)
+												).map((device) => {
+													const deviceStatus = DEVICE_STATUS[device.state];
+													return (
+														<tr
+															key={device.device_id}
+															className="cursor-pointer hover:bg-gray-50"
+															onClick={() =>
+																navigate(`/devices/${device.serial_number}`)
+															}
+														>
+															<td className="px-4 py-3 text-sm font-mono text-gray-900">
+																<Link
+																	to={`/devices/${device.serial_number}`}
+																	className="hover:text-blue-700 hover:underline"
+																	onClick={(event) => event.stopPropagation()}
+																>
+																	{device.serial_number}
+																</Link>
+															</td>
+															<td className="px-4 py-3 text-sm">
+																{device.labels &&
+																Object.keys(device.labels).length > 0 ? (
 																	<div className="flex flex-wrap gap-1">
-																		{health.map((sh) => {
-																			const isHealthy =
-																				sh.active_state === "active";
-																			return (
-																				<span
-																					key={sh.release_service_id}
-																					className={`inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium ${
-																						isHealthy
-																							? "bg-green-100 text-green-700"
-																							: "bg-red-100 text-red-700"
-																					}`}
-																					title={`${sh.service_name}: ${sh.active_state}, restarts: ${sh.n_restarts}`}
+																		{Object.entries(device.labels)
+																			.sort(([a], [b]) => a.localeCompare(b))
+																			.map(([key, value]) => (
+																				<code
+																					key={key}
+																					className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
 																				>
-																					{sh.service_name}
-																					{sh.n_restarts > 0 && (
-																						<span className="ml-1 opacity-75">
-																							({sh.n_restarts})
-																						</span>
-																					)}
-																				</span>
-																			);
-																		})}
+																					{key}={value}
+																				</code>
+																			))}
 																	</div>
-																);
-															})()}
-														</td>
-														<td className="px-4 py-3 text-sm text-gray-600">
-															{device.last_ping ? (
-																<RelativeTime date={device.last_ping} />
-															) : (
-																"Never"
-															)}
-														</td>
-														<td className="px-4 py-3 text-sm text-gray-600">
-															<RelativeTime date={device.added_at} />
-														</td>
-													</tr>
-												);
-											})}
-										</tbody>
-									</table>
-								</div>
+																) : (
+																	<span className="text-xs text-gray-400">
+																		-
+																	</span>
+																)}
+															</td>
+															<td className="px-4 py-3 text-sm">
+																<span
+																	className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
+																>
+																	{device.state === "updated" && (
+																		<CheckCircle2 className="w-3 h-3 mr-1" />
+																	)}
+																	{device.state === "updating" && (
+																		<Loader2 className="w-3 h-3 mr-1 animate-spin" />
+																	)}
+																	{device.state === "scheduled" && (
+																		<Clock className="w-3 h-3 mr-1" />
+																	)}
+																	{deviceStatus.label}
+																</span>
+															</td>
+															<td className="px-4 py-3 text-sm">
+																{(() => {
+																	const health =
+																		serviceHealthByDevice[device.device_id];
+																	if (!health || health.length === 0)
+																		return (
+																			<span className="text-xs text-gray-400">
+																				--
+																			</span>
+																		);
+																	return (
+																		<div className="flex flex-wrap gap-1">
+																			{health.map((sh) => {
+																				const isHealthy =
+																					sh.active_state === "active";
+																				return (
+																					<span
+																						key={sh.release_service_id}
+																						className={`inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium ${
+																							isHealthy
+																								? "bg-green-100 text-green-700"
+																								: "bg-red-100 text-red-700"
+																						}`}
+																						title={`${sh.service_name}: ${sh.active_state}, restarts: ${sh.n_restarts}`}
+																					>
+																						{sh.service_name}
+																						{sh.n_restarts > 0 && (
+																							<span className="ml-1 opacity-75">
+																								({sh.n_restarts})
+																							</span>
+																						)}
+																					</span>
+																				);
+																			})}
+																		</div>
+																	);
+																})()}
+															</td>
+															<td className="px-4 py-3 text-sm text-gray-600">
+																{device.last_ping ? (
+																	<RelativeTime date={device.last_ping} />
+																) : (
+																	"Never"
+																)}
+															</td>
+															<td className="px-4 py-3 text-sm text-gray-600">
+																<RelativeTime date={device.added_at} />
+															</td>
+														</tr>
+													);
+												})}
+											</tbody>
+										</table>
+									</div>
+									{!showAllDevices &&
+										visibleDevices.length > DEVICE_LIST_LIMIT && (
+											<div className="flex items-center gap-3 border-t border-gray-100 px-4 py-3 text-sm text-gray-600">
+												Showing {DEVICE_LIST_LIMIT} of {visibleDevices.length}{" "}
+												devices.
+												<button
+													type="button"
+													className="text-blue-700 hover:underline"
+													onClick={() => setExpandedDeviceList(deviceListKey)}
+												>
+													Show all
+												</button>
+											</div>
+										)}
+								</>
 							)}
 						</div>
 					</>
