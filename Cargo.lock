@@ -320,7 +320,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "api"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -1195,7 +1195,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3686,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "models"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "axum 0.7.9",
  "chrono",
@@ -6103,7 +6103,7 @@ checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
 
 [[package]]
 name = "smith"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -6142,7 +6142,7 @@ dependencies = [
 
 [[package]]
 name = "smith-e2e"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -6154,7 +6154,7 @@ dependencies = [
 
 [[package]]
 name = "smith-rescue"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "nix 0.30.1",
@@ -6168,7 +6168,7 @@ dependencies = [
 
 [[package]]
 name = "smith-updater"
-version = "0.2.252"
+version = "0.2.253"
 dependencies = [
  "anyhow",
  "clap",
