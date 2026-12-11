@@ -62,7 +62,7 @@ We welcome contributions! Whether you're fixing bugs, adding features, or improv
 
 ## Security
 
-Security is a top priority for Smith. If you discover a security vulnerability, please email **security@teton.ai**. We operate a bug bounty program and have paid bounties for responsibly disclosed vulnerabilities. See our [Security Policy](./SECURITY.md) for more details.
+Security is a top priority for Smith. If you discover a security vulnerability, please email **security@teton.ai**. See our [Security Policy](./SECURITY.md) for more details.
 
 ## License
 

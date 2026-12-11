@@ -35,7 +35,7 @@ Smith consists of six components:
 
 ## Security
 
-If you discover a security vulnerability, please email **security@teton.ai**. We operate a bug bounty program and have paid bounties for responsibly disclosed vulnerabilities. See the [security policy](https://github.com/Teton-ai/smith/blob/main/SECURITY.md) for details.
+If you discover a security vulnerability, please email **security@teton.ai**. See the [security policy](https://github.com/Teton-ai/smith/blob/main/SECURITY.md) for details.
 
 ## License
 

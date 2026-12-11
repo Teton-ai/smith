@@ -21,10 +21,6 @@ If you discover a security vulnerability in Smith, please report it by emailing 
 - We will provide a detailed response within 7 days
 - We will work with you to understand and resolve the issue
 
-## Bug Bounty Program
-
-We operate a bug bounty program for security researchers who responsibly disclose vulnerabilities. Bounty amounts are determined based on the severity and impact of the reported issue. We have a track record of paying bounties for valid security findings.
-
 ## Supported Versions
 
 We provide security updates for the latest stable release. Please ensure you are running the most recent version of Smith.
