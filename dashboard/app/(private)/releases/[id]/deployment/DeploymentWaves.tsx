@@ -22,8 +22,9 @@ const wavePhase = (wave: DeploymentWave, now: number): WavePhase => {
 	// A wave whose devices all moved elsewhere has nobody left to wait for.
 	if (new Date(wave.opens_at).getTime() > now && wave.scheduled > 0)
 		return "scheduled";
-	// Superseded devices left this deployment, so they no longer hold a wave open.
-	return wave.updated + wave.superseded >= wave.total
+	// Superseded devices left this deployment and timed out ones were given up
+	// on, so neither holds a wave open.
+	return wave.updated + wave.superseded + wave.timed_out >= wave.total
 		? "complete"
 		: "in-progress";
 };
@@ -40,6 +41,7 @@ const SEGMENTS = [
 	{ key: "healthy", label: "Updated", color: "bg-green-500" },
 	{ key: "unhealthy", label: "Unhealthy", color: "bg-red-500" },
 	{ key: "updating", label: "Updating", color: "bg-blue-500" },
+	{ key: "timedOut", label: "Timed out", color: "bg-amber-600" },
 	{ key: "offline", label: "Offline", color: "bg-amber-400" },
 	{ key: "scheduled", label: "Waiting for wave", color: "bg-gray-200" },
 	{
@@ -57,6 +59,7 @@ const segmentCounts = (wave: DeploymentWave): Record<SegmentKey, number> => {
 		healthy: wave.updated - unhealthy,
 		unhealthy,
 		updating: wave.updating,
+		timedOut: wave.timed_out,
 		offline: wave.offline,
 		scheduled: wave.scheduled,
 		superseded: wave.superseded,
@@ -128,6 +131,9 @@ const WaveRow = ({
 				<span className="flex items-center gap-1">
 					{counts.unhealthy > 0 && (
 						<Badge variant="red">{counts.unhealthy} unhealthy</Badge>
+					)}
+					{wave.timed_out > 0 && (
+						<Badge variant="orange">{wave.timed_out} timed out</Badge>
 					)}
 					{wave.offline > 0 && (
 						<Badge variant="yellow">{wave.offline} offline</Badge>
