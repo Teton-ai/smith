@@ -161,7 +161,9 @@ const ReleaseDetailPage = () => {
 	const { data: existingDeployment, isLoading: deploymentLoading } =
 		useApiGetReleaseDeployment(releaseId, {
 			query: {
-				enabled: !!releaseId && !!release && !release.draft && !release.yanked,
+				// A yanked release keeps its deployment readable: that's when how far
+				// it got matters most.
+				enabled: !!releaseId && !!release && !release.draft,
 				retry: false,
 			},
 		});
@@ -783,14 +785,25 @@ const ReleaseDetailPage = () => {
 								{updateReleaseHook.isPending ? "Publishing..." : "Publish"}
 							</Button>
 						) : release.yanked ? (
-							<Button
-								variant="solid"
-								tone="red"
-								icon={<RotateCcw className="w-4 h-4" />}
-								onClick={() => setShowRollbackModal(true)}
-							>
-								Roll back devices
-							</Button>
+							<>
+								{existingDeployment && (
+									<Button
+										variant="soft"
+										tone="blue"
+										to={`/releases/${releaseId}/deployment`}
+									>
+										View Deployment
+									</Button>
+								)}
+								<Button
+									variant="solid"
+									tone="red"
+									icon={<RotateCcw className="w-4 h-4" />}
+									onClick={() => setShowRollbackModal(true)}
+								>
+									Roll back devices
+								</Button>
+							</>
 						) : (
 							<>
 								{!release?.release_candidate && (

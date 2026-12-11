@@ -42,7 +42,13 @@ const formatClock = (date: string) =>
  * Counts every device currently targeting the release, so canaries show as
  * updated and a device moved to another release since drops out.
  */
-const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
+const StaggeredRolloutProgress = ({
+	releaseId,
+	readOnly,
+}: {
+	releaseId: number;
+	readOnly: boolean;
+}) => {
 	const queryClient = useQueryClient();
 	const [confirmOpen, setConfirmOpen] = useState(false);
 	const [finishError, setFinishError] = useState<string | null>(null);
@@ -117,7 +123,7 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 					</p>
 				)}
 			</div>
-			{waiting && (
+			{waiting && !readOnly && (
 				<div className="mt-4">
 					<Button
 						variant="secondary"
@@ -580,7 +586,7 @@ const DeploymentStatusPage = () => {
 																</Button>
 															</div>
 														</div>
-													) : (
+													) : release.yanked ? null : (
 														<div className="mt-4">
 															<Button
 																loading={confirmFullRolloutHook.isPending}
@@ -659,7 +665,10 @@ const DeploymentStatusPage = () => {
 									</div>
 								)}
 							{deployment.status === "Done" && (
-								<StaggeredRolloutProgress releaseId={releaseId} />
+								<StaggeredRolloutProgress
+									releaseId={releaseId}
+									readOnly={release.yanked}
+								/>
 							)}
 							<DeploymentWaves
 								releaseId={releaseId}
