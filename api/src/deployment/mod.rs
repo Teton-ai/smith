@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use chrono::{DateTime, Utc};
 use models::deployment::Deployment;
@@ -278,8 +278,8 @@ pub struct DeploymentDeviceWithStatus {
     pub added_at: chrono::DateTime<chrono::Utc>,
     /// The same state the wave summary counts.
     pub state: DeploymentDeviceState,
-    #[schema(value_type = HashMap<String, String>)]
-    pub labels: SqlxJson<HashMap<String, String>>,
+    #[schema(value_type = BTreeMap<String, String>)]
+    pub labels: SqlxJson<BTreeMap<String, String>>,
 }
 
 pub async fn get_deployment(
@@ -1201,7 +1201,7 @@ pub async fn get_devices_in_deployment(
                 d.last_ping,
                 dd.created_at AS added_at,
                 ds.state AS "state!: DeploymentDeviceState",
-                COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
+                COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<BTreeMap<String, String>>"
             FROM deployment_devices dd
             JOIN deployment_device_state ds
                 ON ds.deployment_id = dd.deployment_id AND ds.device_id = dd.device_id

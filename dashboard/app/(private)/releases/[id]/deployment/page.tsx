@@ -832,16 +832,16 @@ const DeploymentStatusPage = () => {
 																{device.labels &&
 																Object.keys(device.labels).length > 0 ? (
 																	<div className="flex flex-wrap gap-1">
-																		{Object.entries(device.labels)
-																			.sort(([a], [b]) => a.localeCompare(b))
-																			.map(([key, value]) => (
+																		{Object.entries(device.labels).map(
+																			([key, value]) => (
 																				<code
 																					key={key}
 																					className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
 																				>
 																					{key}={value}
 																				</code>
-																			))}
+																			),
+																		)}
 																	</div>
 																) : (
 																	<span className="text-xs text-gray-400">
