@@ -745,25 +745,34 @@ const DeploymentStatusPage = () => {
 												return (
 													<tr
 														key={device.device_id}
-														className="hover:bg-gray-50"
+														className="cursor-pointer hover:bg-gray-50"
+														onClick={() =>
+															navigate(`/devices/${device.serial_number}`)
+														}
 													>
 														<td className="px-4 py-3 text-sm font-mono text-gray-900">
-															{device.serial_number}
+															<Link
+																to={`/devices/${device.serial_number}`}
+																className="hover:text-blue-700 hover:underline"
+																onClick={(event) => event.stopPropagation()}
+															>
+																{device.serial_number}
+															</Link>
 														</td>
 														<td className="px-4 py-3 text-sm">
 															{device.labels &&
 															Object.keys(device.labels).length > 0 ? (
 																<div className="flex flex-wrap gap-1">
-																	{Object.entries(device.labels).map(
-																		([key, value]) => (
+																	{Object.entries(device.labels)
+																		.sort(([a], [b]) => a.localeCompare(b))
+																		.map(([key, value]) => (
 																			<code
 																				key={key}
 																				className="px-1.5 py-0.5 text-xs font-mono rounded border bg-gray-100 text-gray-700 border-gray-200"
 																			>
 																				{key}={value}
 																			</code>
-																		),
-																	)}
+																		))}
 																</div>
 															) : (
 																<span className="text-xs text-gray-400">-</span>
