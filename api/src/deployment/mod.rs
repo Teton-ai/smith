@@ -241,6 +241,23 @@ pub async fn stagger_retarget(
     })
 }
 
+/// Where a device stands in its deployment, from the `deployment_device_state` view.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum DeploymentDeviceState {
+    /// Reached the release, even if it moved on since.
+    Updated,
+    /// Retargeted to another release or archived before reaching this one.
+    Superseded,
+    /// Its wave hasn't opened yet.
+    Scheduled,
+    /// Allowed to move, but hasn't been seen for 3 minutes.
+    Offline,
+    /// Allowed to move and online, but not on the release yet.
+    Updating,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct DeploymentDeviceWithStatus {
     pub device_id: i32,
@@ -249,6 +266,8 @@ pub struct DeploymentDeviceWithStatus {
     pub target_release_id: Option<i32>,
     pub last_ping: Option<chrono::DateTime<chrono::Utc>>,
     pub added_at: chrono::DateTime<chrono::Utc>,
+    /// The same state the wave summary counts.
+    pub state: DeploymentDeviceState,
     #[schema(value_type = HashMap<String, String>)]
     pub labels: SqlxJson<HashMap<String, String>>,
 }
@@ -1024,15 +1043,9 @@ pub async fn get_deployment_waves(
         DeploymentWave,
         r#"WITH states AS (
             SELECT
-                dd.wave,
-                dd.opens_at,
-                CASE
-                    WHEN dd.reached_at IS NOT NULL OR dev.release_id = dep.release_id THEN 'updated'
-                    WHEN dev.target_release_id IS DISTINCT FROM dep.release_id OR dev.archived THEN 'superseded'
-                    WHEN dev.target_release_eligible_at > NOW() THEN 'scheduled'
-                    WHEN dev.last_ping IS NULL OR dev.last_ping < NOW() - INTERVAL '3 minutes' THEN 'offline'
-                    ELSE 'updating'
-                END AS state,
+                ds.wave,
+                ds.opens_at,
+                ds.state,
                 dev.release_id = dep.release_id AND EXISTS (
                     SELECT 1 FROM release_services rs
                     WHERE rs.release_id = dep.release_id
@@ -1045,12 +1058,12 @@ pub async fn get_deployment_waves(
                       )
                 ) AS unhealthy
             FROM deployment dep
-            JOIN deployment_devices dd ON dd.deployment_id = dep.id
-            JOIN device dev ON dev.id = dd.device_id
+            JOIN deployment_device_state ds ON ds.deployment_id = dep.id
+            JOIN device dev ON dev.id = ds.device_id
             WHERE dep.release_id = $1
         )
         SELECT
-            wave,
+            wave AS "wave!",
             MIN(opens_at) AS "opens_at!",
             COUNT(*) AS "total!",
             COUNT(*) FILTER (WHERE state = 'updated') AS "updated!",
@@ -1094,13 +1107,17 @@ pub async fn get_devices_in_deployment(
                 d.target_release_id,
                 d.last_ping,
                 dd.created_at AS added_at,
+                ds.state AS "state!: DeploymentDeviceState",
                 COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
             FROM deployment_devices dd
+            JOIN deployment_device_state ds
+                ON ds.deployment_id = dd.deployment_id AND ds.device_id = dd.device_id
             JOIN device d ON dd.device_id = d.id
             LEFT JOIN device_label dl ON dl.device_id = d.id
             LEFT JOIN label l ON l.id = dl.label_id
             WHERE dd.deployment_id = $1 AND dd.wave = $2
-            GROUP BY d.id, d.serial_number, d.release_id, d.target_release_id, d.last_ping, dd.created_at
+            GROUP BY d.id, d.serial_number, d.release_id, d.target_release_id, d.last_ping,
+                dd.created_at, ds.state
             ORDER BY dd.created_at ASC, d.id ASC
             "#,
         deployment.id,
@@ -1519,6 +1536,35 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// Every wave's counts must match the states its device list reports.
+    async fn assert_waves_match_device_lists(release_id: i32, pool: &PgPool) -> anyhow::Result<()> {
+        for wave in get_deployment_waves(release_id, pool).await? {
+            let devices = get_devices_in_deployment(release_id, wave.wave, pool).await?;
+            let count = |state| devices.iter().filter(|d| d.state == state).count() as i64;
+            assert_eq!(
+                [
+                    wave.total,
+                    wave.updated,
+                    wave.superseded,
+                    wave.scheduled,
+                    wave.offline,
+                    wave.updating
+                ],
+                [
+                    devices.len() as i64,
+                    count(DeploymentDeviceState::Updated),
+                    count(DeploymentDeviceState::Superseded),
+                    count(DeploymentDeviceState::Scheduled),
+                    count(DeploymentDeviceState::Offline),
+                    count(DeploymentDeviceState::Updating),
+                ],
+                "wave {} summary and device list disagree",
+                wave.wave
+            );
+        }
+        Ok(())
+    }
+
     #[sqlx::test]
     #[ignore = "needs disposable Postgres; run with --test-threads=1"]
     async fn deployment_waves_track_canaries_staggered_waves_and_outcomes(
@@ -1590,12 +1636,15 @@ pub(crate) mod tests {
         assert_eq!(waves[2].wave, 2);
         assert_eq!(waves[2].total, 1);
         assert_eq!(waves[2].scheduled, 1);
+        assert_waves_match_device_lists(target, &pool).await?;
 
         // Finish Now opens the scheduled wave, not just its devices.
         assert_eq!(release_waiting_devices(target, &pool).await?, 1);
         let waves = get_deployment_waves(target, &pool).await?;
         assert_eq!(waves[2].scheduled, 0);
-        assert!(waves[2].opens_at <= chrono::Utc::now());
+        // The database clock opened it, so compare against that one.
+        let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&pool).await?;
+        assert!(waves[2].opens_at <= db_now);
 
         // Retargeting a pending follower marks it superseded; moving the canary
         // to a later release preserves its `updated` status via reached_at.
@@ -1613,6 +1662,7 @@ pub(crate) mod tests {
         let total_superseded: i64 = waves[1..].iter().map(|w| w.superseded).sum();
         assert_eq!(total_updated, 1);
         assert_eq!(total_superseded, 1);
+        assert_waves_match_device_lists(target, &pool).await?;
         Ok(())
     }
 }

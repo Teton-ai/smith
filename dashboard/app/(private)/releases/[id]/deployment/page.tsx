@@ -10,7 +10,6 @@ import {
 	Rocket,
 	XCircle,
 } from "lucide-react";
-import moment from "moment";
 import { useEffect, useId, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
@@ -142,6 +141,33 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 			/>
 		</div>
 	);
+};
+
+// The server computes the state, so the list matches the wave summary.
+const DEVICE_STATUS: Record<
+	DeploymentDeviceWithStatus["state"],
+	{ label: string; color: string }
+> = {
+	updated: {
+		label: "Updated",
+		color: "text-green-700 bg-green-100 border-green-200",
+	},
+	updating: {
+		label: "Updating...",
+		color: "text-blue-700 bg-blue-100 border-blue-200",
+	},
+	scheduled: {
+		label: "Waiting for wave",
+		color: "text-gray-700 bg-gray-100 border-gray-200",
+	},
+	offline: {
+		label: "Offline",
+		color: "text-amber-800 bg-amber-50 border-amber-200",
+	},
+	superseded: {
+		label: "Moved to another release",
+		color: "text-gray-700 bg-gray-100 border-gray-200",
+	},
 };
 
 const DeploymentStatusPage = () => {
@@ -296,31 +322,6 @@ const DeploymentStatusPage = () => {
 			},
 		},
 	});
-
-	const getDeviceStatus = (device: DeploymentDeviceWithStatus) => {
-		if (device.release_id === releaseId) {
-			return {
-				status: "updated",
-				label: "Updated",
-				color: "text-green-700 bg-green-100 border-green-200",
-			};
-		}
-		if (
-			device.last_ping &&
-			moment(device.last_ping).isAfter(moment().subtract(3, "minutes"))
-		) {
-			return {
-				status: "updating",
-				label: "Updating...",
-				color: "text-blue-700 bg-blue-100 border-blue-200",
-			};
-		}
-		return {
-			status: "pending",
-			label: "Pending",
-			color: "text-gray-700 bg-gray-100 border-gray-200",
-		};
-	};
 
 	const getStatusIcon = (status: Deployment["status"]) => {
 		switch (status) {
@@ -741,7 +742,7 @@ const DeploymentStatusPage = () => {
 										</thead>
 										<tbody className="bg-white divide-y divide-gray-200">
 											{visibleDevices.map((device) => {
-												const deviceStatus = getDeviceStatus(device);
+												const deviceStatus = DEVICE_STATUS[device.state];
 												return (
 													<tr
 														key={device.device_id}
@@ -782,13 +783,13 @@ const DeploymentStatusPage = () => {
 															<span
 																className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
 															>
-																{deviceStatus.status === "updated" && (
+																{device.state === "updated" && (
 																	<CheckCircle2 className="w-3 h-3 mr-1" />
 																)}
-																{deviceStatus.status === "updating" && (
+																{device.state === "updating" && (
 																	<Loader2 className="w-3 h-3 mr-1 animate-spin" />
 																)}
-																{deviceStatus.status === "pending" && (
+																{device.state === "scheduled" && (
 																	<Clock className="w-3 h-3 mr-1" />
 																)}
 																{deviceStatus.label}
