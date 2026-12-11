@@ -13,7 +13,9 @@ const formatClock = (date: string) =>
 type WavePhase = "scheduled" | "in-progress" | "complete";
 
 const wavePhase = (wave: DeploymentWave, now: number): WavePhase => {
-	if (new Date(wave.opens_at).getTime() > now) return "scheduled";
+	// A wave whose devices all moved elsewhere has nobody left to wait for.
+	if (new Date(wave.opens_at).getTime() > now && wave.scheduled > 0)
+		return "scheduled";
 	// Superseded devices left this deployment, so they no longer hold a wave open.
 	return wave.updated + wave.superseded >= wave.total
 		? "complete"
