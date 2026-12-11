@@ -1,7 +1,9 @@
 use crate::State;
 use crate::config::Config;
+use crate::middlewares::authorization;
 use crate::package::Package;
 use crate::storage::{self, Storage};
+use crate::user::CurrentUser;
 use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
@@ -61,6 +63,7 @@ pub struct ReleasePackageRequest {
     path = "/packages",
     request_body(content = ReleasePackageRequest, content_type = "multipart/form-data"),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = 200, description = "Sucess releasing package"),
         (status = 500, description = "Failure", body = String),
     ),
@@ -71,8 +74,12 @@ pub struct ReleasePackageRequest {
 )]
 pub async fn release_package(
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     TypedMultipart(ReleasePackageRequest { mut file }): TypedMultipart<ReleasePackageRequest>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let file_name = file.metadata.file_name.unwrap_or(String::from("data.bin"));
 
     let mut buf = Vec::new();

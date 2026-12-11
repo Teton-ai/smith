@@ -1,4 +1,5 @@
 use crate::State;
+use crate::middlewares::authorization;
 use crate::package::extract_services_from_deb;
 use crate::release::{get_current_lts_release, get_latest_distribution_release};
 use crate::storage::Storage;
@@ -81,6 +82,7 @@ pub struct NewDistribution {
     path = "/distributions",
     request_body = NewDistribution,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "Distribution created successfully"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to create distribution"),
     ),
@@ -91,8 +93,12 @@ pub struct NewDistribution {
 )]
 pub async fn create_distribution(
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(distribution): Json<NewDistribution>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut tx = state.pg_pool.begin().await.map_err(|err| {
         error!("Failed to start transaction {err}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -285,6 +291,7 @@ pub async fn get_distribution_lts_release(
     ),
     request_body = NewDistributionRelease,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::CREATED, description = "Distribution release created successfully", body = i32),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to create distribution release"),
     ),
@@ -299,6 +306,9 @@ pub async fn create_distribution_release(
     Path(distribution_id): Path<i32>,
     Json(distribution_release): Json<NewDistributionRelease>,
 ) -> axum::response::Result<Json<i32>, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut tx = state.pg_pool.begin().await.map_err(|err| {
         error!("Failed to start transaction {err}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -435,6 +445,7 @@ pub async fn create_distribution_release(
         ("distribution_id" = i32, Path),
     ),
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Successfully deleted the distribution"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to delete distribution"),
     ),
@@ -446,7 +457,11 @@ pub async fn create_distribution_release(
 pub async fn delete_distribution_by_id(
     Path(distribution_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     sqlx::query!(r#"DELETE FROM distribution WHERE id = $1"#, distribution_id)
         .execute(&state.pg_pool)
         .await
@@ -471,6 +486,7 @@ pub struct UpdateDistributionArchived {
     ),
     request_body = UpdateDistributionArchived,
     responses(
+        (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::NO_CONTENT, description = "Successfully updated the distribution archived state"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to update distribution archived state"),
     ),
@@ -482,8 +498,12 @@ pub struct UpdateDistributionArchived {
 pub async fn update_distribution_archived(
     Path(distribution_id): Path<i32>,
     Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
     Json(payload): Json<UpdateDistributionArchived>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::can_release(&current_user) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     sqlx::query!(
         r#"UPDATE distribution SET archived = $1 WHERE id = $2"#,
         payload.archived,

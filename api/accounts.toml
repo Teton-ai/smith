@@ -8,6 +8,10 @@
 #   - a listed user is granted their role on first login
 #   - roles must be defined in roles.toml; any others are logged and ignored
 #
+# Auth0 machine-to-machine clients (CI) have no email: list them by their token
+# subject, `<client_id>@clients`. Their role applies only to tokens issued to
+# that client, never to a user whose email happens to match.
+#
 # When ACCOUNTS_CONFIG is unset the feature is off and roles are left untouched.
 
 [accounts]

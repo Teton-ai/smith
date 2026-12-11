@@ -126,7 +126,11 @@ impl CurrentUser {
         for (email, role) in &accounts.accounts {
             // `default` is already everyone's baseline; an undefined role would
             // grant no permissions, so skip it rather than assign a dead row.
-            if role == "default" || authorization.permissions_for_role(role).is_empty() {
+            // Machine clients get their role per token, never by email.
+            if role == "default"
+                || authorization.permissions_for_role(role).is_empty()
+                || AccountsConfig::is_machine_client(email)
+            {
                 continue;
             }
             // Set the user's single role to the file role (insert if they somehow
@@ -163,6 +167,7 @@ impl CurrentUser {
         let Some(role) = accounts
             .accounts
             .iter()
+            .filter(|(listed, _)| !AccountsConfig::is_machine_client(listed))
             .find_map(|(listed, role)| listed.eq_ignore_ascii_case(email.trim()).then_some(role))
         else {
             return Ok(());
@@ -222,5 +227,20 @@ impl CurrentUser {
         };
 
         Ok(current_user)
+    }
+
+    /// Adds a role's permissions for this request only. Used for machine
+    /// clients, whose role comes from the accounts file per token.
+    pub fn grant_role(&mut self, authorization: &AuthorizationConfig, role: &str) {
+        self.permissions
+            .extend(authorization.permissions_for_role(role));
+    }
+
+    #[cfg(test)]
+    pub fn with_role(authorization: &AuthorizationConfig, role: &str) -> Self {
+        CurrentUser {
+            user_id: 0,
+            permissions: authorization.permissions_for_role(role),
+        }
     }
 }

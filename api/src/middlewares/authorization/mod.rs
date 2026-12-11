@@ -21,6 +21,13 @@ pub fn check(current_user: CurrentUser, resource: &str, action: &str) -> bool {
     has_permission
 }
 
+/// Deciding what devices install is root on the fleet: smithd installs release
+/// packages as root. Every package, OS image, release, distribution and
+/// deployment write, and every change to a device's target release, needs it.
+pub fn can_release(current_user: &CurrentUser) -> bool {
+    check(current_user.clone(), "releases", "write")
+}
+
 /// The permission required to dispatch a given command. Exhaustive on purpose:
 /// a new `SafeCommandTx` variant cannot be added without declaring how it is
 /// gated, so dangerous commands can never slip through ungated.
@@ -124,6 +131,22 @@ impl AccountsConfig {
             .map(|(email, role)| (email.trim().to_lowercase(), role))
             .collect();
         Ok(AccountsConfig { accounts })
+    }
+
+    /// Auth0 machine-to-machine clients have no email, so they are listed by
+    /// their token subject, `<client_id>@clients`. Such keys must never match a
+    /// user by email: anyone could sign up with an address shaped like one.
+    pub fn is_machine_client(key: &str) -> bool {
+        key.ends_with("@clients")
+    }
+
+    /// The role listed for a machine-to-machine token's subject, if any.
+    pub fn machine_client_role(&self, sub: &str) -> Option<&str> {
+        let sub = sub.trim().to_lowercase();
+        if !Self::is_machine_client(&sub) {
+            return None;
+        }
+        self.accounts.get(&sub).map(String::as_str)
     }
 
     /// (email, role) pairs whose role is not defined in `authorization`. Used at
@@ -251,6 +274,39 @@ mod tests {
             command,
             continue_on_error: false,
         }
+    }
+
+    #[test]
+    fn only_admin_can_release() -> Result<()> {
+        let roles = AuthorizationConfig::new(include_str!("../../../roles.toml"))?;
+        assert!(!can_release(&CurrentUser::with_role(&roles, "default")));
+        assert!(can_release(&CurrentUser::with_role(&roles, "admin")));
+        assert!(!can_release(&CurrentUser::with_role(
+            &roles,
+            "no-such-role"
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn machine_client_role_only_matches_client_subjects() -> Result<()> {
+        let accounts = AccountsConfig::new(
+            r#"
+            [accounts]
+            "AbC123@clients" = "admin"
+            "person@example.com" = "admin"
+            "#,
+        )?;
+        assert_eq!(
+            accounts.machine_client_role("AbC123@clients"),
+            Some("admin")
+        );
+        assert_eq!(accounts.machine_client_role("other@clients"), None);
+        // A human subject or email never resolves through the machine path.
+        assert_eq!(accounts.machine_client_role("person@example.com"), None);
+        assert!(AccountsConfig::is_machine_client("abc123@clients"));
+        assert!(!AccountsConfig::is_machine_client("person@example.com"));
+        Ok(())
     }
 
     #[test]
