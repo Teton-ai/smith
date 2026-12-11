@@ -5,7 +5,7 @@ use sqlx::types::{
     Json, Uuid,
     chrono::{DateTime, Utc},
 };
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -50,8 +50,8 @@ pub struct Device {
     pub observed_intent_version: Option<i32>,
     #[schema(value_type = Option<serde_json::Value>)]
     pub network_conditions: Option<Value>,
-    #[schema(value_type = HashMap<String, String>)]
-    pub labels: Json<HashMap<String, String>>,
+    #[schema(value_type = BTreeMap<String, String>)]
+    pub labels: Json<BTreeMap<String, String>>,
 }
 
 /// Column to sort the device list by. If None, devices are ordered by
