@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1",
+  "query": "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1 FOR SHARE",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "a61514b7d7f681c9656c79a57dfce1c117ca7fb0550ffc236e7a3e97d523324d"
+  "hash": "f0eb50b24ce524c4c879927c6a4e3e1d1b1a5d555e3716bd462f3784e5d58d7e"
 }

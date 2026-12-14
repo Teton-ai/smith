@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT release_id FROM device WHERE id = $1",
+  "query": "SELECT release_id FROM device WHERE id = $1 FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       true
     ]
   },
-  "hash": "16e4853adb0bc440a139abba04b1aef944a53686bf8ffc94463418e7b131ec36"
+  "hash": "ac49588874ae4feac6a5e345dd5cd80aeecd2f20ef014a84367f1b254260ae83"
 }
