@@ -10,9 +10,11 @@ use axum::http::{Request, StatusCode};
 use axum::response::Redirect;
 use axum::{Extension, Router, middleware, routing::get};
 use config::Config;
+use futures::future::BoxFuture;
 use middlewares::authorization::{AccountsConfig, AuthorizationConfig};
+use sqlx::pool::PoolConnectionMetadata;
 use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
-use sqlx::{Connection, Executor};
+use sqlx::{Connection, Executor, Row};
 use std::env;
 use std::fs::File;
 use std::future::ready;
@@ -165,6 +167,30 @@ const HOME_PERMITS: usize = 80;
 // Bounds queued /home waiters during reconnect bursts before instant 503 shedding.
 const HOME_MAX_WAITERS: usize = 320;
 
+/// False when an idle pooled connection still has a transaction open; the pool
+/// then closes it. sqlx sends `BEGIN` before it counts the transaction, so a
+/// `begin()` future dropped mid-flight leaves one behind. Every "autocommit"
+/// statement that later draws that connection then joins it and keeps its row
+/// locks (the 2026-12-09 /home 503s).
+///
+/// Must use the simple query protocol: only there does `now()` equal
+/// `statement_timestamp()` outside a transaction.
+fn has_no_open_transaction(
+    conn: &mut PgConnection,
+    _meta: PoolConnectionMetadata,
+) -> BoxFuture<'_, Result<bool, sqlx::Error>> {
+    Box::pin(async move {
+        let row = conn
+            .fetch_one(sqlx::raw_sql("SELECT now() = statement_timestamp()"))
+            .await?;
+        let clean: bool = row.try_get(0)?;
+        if !clean {
+            tracing::error!("Closing a pooled connection that was idle with an open transaction");
+        }
+        Ok(clean)
+    })
+}
+
 fn main() {
     logging::init_logging();
 
@@ -282,6 +308,9 @@ async fn start_main_server(
                 Ok(())
             })
         })
+        // The check below is also the liveness test, so skip sqlx's own ping.
+        .test_before_acquire(false)
+        .before_acquire(has_no_open_transaction)
         .connect(&config.database_url)
         .await
         .expect("can't connect to database.");
@@ -677,5 +706,47 @@ mod migration_tests {
                 migration.description.as_ref(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::has_no_open_transaction;
+    use futures::FutureExt;
+    use sqlx::Connection;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    // The 2026-12-09 outage: a `begin()` dropped before Postgres answers leaves
+    // `BEGIN` open on a connection that goes back to the pool as idle.
+    #[sqlx::test(migrations = false)]
+    #[ignore = "needs the compose Postgres; run with --test-threads=1"]
+    async fn pool_closes_a_connection_left_in_a_transaction(
+        pool_options: PgPoolOptions,
+        connect_options: PgConnectOptions,
+    ) -> anyhow::Result<()> {
+        let pool = pool_options
+            .max_connections(1)
+            .test_before_acquire(false)
+            .before_acquire(has_no_open_transaction)
+            .connect_with(connect_options)
+            .await?;
+
+        let mut conn = pool.acquire().await?;
+        let leaked: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await?;
+        // One poll sends `BEGIN`, then the future is dropped before the answer.
+        assert!(
+            conn.begin().now_or_never().is_none(),
+            "begin() finished before it was dropped"
+        );
+        drop(conn);
+
+        let mut conn = pool.acquire().await?;
+        let next: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await?;
+        assert_ne!(next, leaked, "the pool handed out the leaked connection");
+        Ok(())
     }
 }
