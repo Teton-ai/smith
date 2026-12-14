@@ -2455,7 +2455,7 @@ async fn record_device_archival(
     ),
     responses(
         (status = StatusCode::NO_CONTENT, description = "Device archived, its approval removed and its token cleared"),
-        (status = StatusCode::FORBIDDEN, description = "Missing devices:write permission"),
+        (status = StatusCode::FORBIDDEN, description = "Missing devices:delete permission"),
         (status = StatusCode::NOT_FOUND, description = "Device not found"),
         (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to delete device"),
     ),
@@ -2469,7 +2469,7 @@ pub async fn delete_device(
     Path(device_id): Path<i32>,
     Extension(state): Extension<State>,
 ) -> axum::response::Result<StatusCode, StatusCode> {
-    if !authorization::check(current_user.clone(), "devices", "write") {
+    if !authorization::check(current_user.clone(), "devices", "delete") {
         return Err(StatusCode::FORBIDDEN);
     }
 
