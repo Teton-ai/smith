@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT NOT (approved OR ever_approved) AS \"never_approved!\"\n            FROM device WHERE id = $1 AND NOT archived FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "never_approved!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "329450626ce6b0f860555bb32c17a56298fd37c7b2fc35638f97ccde6b68e469"
+}

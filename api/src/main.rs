@@ -566,6 +566,7 @@ async fn start_main_server(
             device::route::approve_device,
             device::route::revoke_device_approval
         ))
+        .routes(routes!(device::route::reject_device))
         .routes(routes!(device::route::revoke_device))
         .routes(routes!(device::route::update_devices_target_release))
         .routes(routes!(device::route::update_devices_follow_latest))

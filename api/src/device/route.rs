@@ -2473,12 +2473,66 @@ pub async fn delete_device(
         return Err(StatusCode::FORBIDDEN);
     }
 
+    archive_device(&state, device_id, current_user.user_id, false).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/devices/{device_id}/reject",
+    params(("device_id" = i32, Path)),
+    responses(
+        (status = StatusCode::NO_CONTENT, description = "Pending device rejected and archived"),
+        (status = StatusCode::FORBIDDEN, description = "Missing devices:write permission"),
+        (status = StatusCode::NOT_FOUND, description = "Device not found or already archived"),
+        (status = StatusCode::CONFLICT, description = "Device has already been approved"),
+        (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to reject device"),
+    ),
+    security(("auth_token" = [])),
+    tag = DEVICES_TAG
+)]
+pub async fn reject_device(
+    Extension(current_user): Extension<CurrentUser>,
+    Path(device_id): Path<i32>,
+    Extension(state): Extension<State>,
+) -> axum::response::Result<StatusCode, StatusCode> {
+    if !authorization::check(current_user.clone(), "devices", "write") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    archive_device(&state, device_id, current_user.user_id, true).await
+}
+
+async fn archive_device(
+    state: &State,
+    device_id: i32,
+    user_id: i32,
+    pending_only: bool,
+) -> axum::response::Result<StatusCode, StatusCode> {
     let mut tx = state.pg_pool.begin().await.map_err(|err| {
         error!("Failed to start transaction {err}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    record_device_archival(&mut tx, device_id, current_user.user_id)
+    if pending_only {
+        let never_approved = sqlx::query_scalar!(
+            r#"SELECT NOT (approved OR ever_approved) AS "never_approved!"
+            FROM device WHERE id = $1 AND NOT archived FOR UPDATE"#,
+            device_id
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| {
+            error!("Failed to check approval history for device {device_id}: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+        if !never_approved {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+
+    record_device_archival(&mut tx, device_id, user_id)
         .await
         .map_err(|err| match err {
             sqlx::Error::RowNotFound => StatusCode::NOT_FOUND,
@@ -5328,11 +5382,21 @@ mod approval_attribution {
 
 #[cfg(test)]
 mod device_revocation {
-    use super::{record_device_approval, record_device_archival, record_device_revocation};
+    use super::{
+        approve_device, delete_device, record_device_approval, record_device_archival,
+        record_device_revocation, reject_device, revoke_device,
+    };
+    use crate::State;
     use crate::device::load_device_poll_state;
     use crate::handlers::device_by_opaque_token;
-    use axum::http::StatusCode;
+    use crate::middlewares::authorization::AuthorizationConfig;
+    use crate::user::CurrentUser;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use axum::routing::{delete, post};
+    use axum::{Extension, Router};
     use sqlx::PgPool;
+    use tower::ServiceExt;
 
     async fn insert_approved_device(
         pool: &PgPool,
@@ -5385,6 +5449,138 @@ mod device_revocation {
         .bind(id)
         .fetch_one(pool)
         .await?)
+    }
+
+    fn device_routes(pool: &PgPool, user_id: i32, role: &str) -> anyhow::Result<Router> {
+        device_routes_with_state(user_id, role, State::test_state(pool.clone())?)
+    }
+
+    fn device_routes_with_state(user_id: i32, role: &str, state: State) -> anyhow::Result<Router> {
+        let roles = AuthorizationConfig::new(include_str!("../../roles.toml"))?;
+        let mut user = CurrentUser::with_role(&roles, role);
+        user.user_id = user_id;
+        Ok(Router::new()
+            .route("/devices/:id", delete(delete_device))
+            .route("/devices/:id/approval", post(approve_device))
+            .route("/devices/:id/reject", post(reject_device))
+            .route("/devices/:id/revoke", post(revoke_device))
+            .layer(Extension(user))
+            .layer(Extension(state)))
+    }
+
+    async fn request(app: &Router, method: Method, uri: String) -> anyhow::Result<StatusCode> {
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())?,
+            )
+            .await?
+            .status())
+    }
+
+    async fn insert_pending_device(pool: &PgPool, serial: &str) -> anyhow::Result<i32> {
+        Ok(
+            sqlx::query_scalar("INSERT INTO device (serial_number) VALUES ($1) RETURNING id")
+                .bind(serial)
+                .fetch_one(pool)
+                .await?,
+        )
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn archive_requires_device_delete_permission(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let device = insert_approved_device(&pool, "delete-permission", "archive-token").await?;
+        let uri = format!("/devices/{device}");
+        let writer = device_routes(&pool, user, "default")?;
+        assert_eq!(
+            request(&writer, Method::DELETE, uri.clone()).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state(&pool, device).await?,
+            (true, false, Some("archive-token".into()))
+        );
+
+        let admin = device_routes(&pool, user, "admin")?;
+        assert_eq!(
+            request(&admin, Method::DELETE, uri).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(state(&pool, device).await?, (false, true, None));
+        assert_eq!(
+            last_ledger(&pool, device).await?,
+            ("archived".into(), Some(user))
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn reject_requires_device_write_permission(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let device = insert_pending_device(&pool, "reject-pending").await?;
+        let uri = format!("/devices/{device}/reject");
+        let unprivileged = device_routes(&pool, user, "no-such-role")?;
+        assert_eq!(
+            request(&unprivileged, Method::POST, uri.clone()).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(state(&pool, device).await?, (false, false, None));
+
+        let writer = device_routes(&pool, user, "default")?;
+        assert_eq!(
+            request(&writer, Method::POST, uri.clone()).await?,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(state(&pool, device).await?, (false, true, None));
+        assert_eq!(
+            last_ledger(&pool, device).await?,
+            ("archived".into(), Some(user))
+        );
+        assert_eq!(
+            request(&writer, Method::POST, uri).await?,
+            StatusCode::NOT_FOUND
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn reject_refuses_approved_and_revoked_devices(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let device = insert_pending_device(&pool, "cannot-reject").await?;
+        let app_state = State::test_state(pool.clone())?;
+        let _events = app_state.public_events.lock().await.subscribe();
+        let writer = device_routes_with_state(user, "default", app_state)?;
+        let reject = format!("/devices/{device}/reject");
+        assert_eq!(
+            request(&writer, Method::POST, format!("/devices/{device}/approval")).await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(&writer, Method::POST, reject.clone()).await?,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(state(&pool, device).await?, (true, false, None));
+        assert_eq!(
+            request(&writer, Method::POST, format!("/devices/{device}/revoke")).await?,
+            StatusCode::OK
+        );
+        assert_eq!(
+            request(&writer, Method::POST, reject).await?,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(state(&pool, device).await?, (false, false, None));
+        assert_eq!(
+            last_ledger(&pool, device).await?,
+            ("revoked".into(), Some(user))
+        );
+        Ok(())
     }
 
     #[sqlx::test]
