@@ -1107,6 +1107,7 @@ pub struct DevicePollState {
     pub approved: bool,
     pub archived: bool,
     pub has_token: bool,
+    token_sha256: Option<String>,
     now: DateTime<Utc>,
 }
 
@@ -1124,6 +1125,13 @@ impl DevicePollState {
 
     pub fn is_active(&self) -> bool {
         self.approved && !self.archived && self.has_token
+    }
+
+    /// A JWT minted from an earlier token, before a revoke and re-registration,
+    /// must not authenticate again. `None` means nothing to compare: opaque-token
+    /// auth or a JWT from before the claim existed.
+    pub fn holds_token(&self, token_sha256: Option<&str>) -> bool {
+        token_sha256.is_none_or(|hash| self.token_sha256.as_deref() == Some(hash))
     }
 
     pub fn ip_address_id(&self) -> Option<i64> {
@@ -1254,7 +1262,9 @@ pub async fn load_device_poll_state(
         r#"SELECT release_id, target_release_id, target_release_id_set_at,
             target_release_eligible_at, download_slot_release_id, download_slot_at,
             ip_address_id, settings_version, approved, archived,
-            (token IS NOT NULL) AS "has_token!", NOW() AS "now!"
+            (token IS NOT NULL) AS "has_token!",
+            encode(sha256(convert_to(token, 'UTF8')), 'hex') AS token_sha256,
+            NOW() AS "now!"
         FROM device WHERE id = $1"#,
         device_id
     )
