@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM device\n             WHERE device.release_id IN (\n                SELECT id FROM release WHERE distribution_id = $1\n             )\n             AND device.follow_latest\n             AND NOT EXISTS (\n                SELECT 1 FROM deployment_devices dd\n                JOIN deployment dep ON dep.id = dd.deployment_id\n                JOIN release newer ON newer.id = dep.release_id\n                WHERE dd.device_id = device.id\n                  AND dep.status = 'in_progress'\n                  AND newer.created_at > (SELECT created_at FROM release WHERE id = $2)\n             )\n             FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c8a62ecd8d32ce19169138de02c88c18c1875352f403f177b6ecb75f851db63d"
+}

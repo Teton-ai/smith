@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id\n         FROM deployment_devices dd\n         JOIN device d ON d.id = dd.device_id\n         WHERE dd.deployment_id = $1\n         ORDER BY d.id\n         FOR NO KEY UPDATE OF d",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dc37685b1df125e4f5532d859fbb61a8220ede654d89f1b914c4cf2098dd5103"
+}

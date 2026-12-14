@@ -1,9 +1,9 @@
 use crate::State;
 use crate::deployment::{
-    Deployment, DeploymentDeviceWithStatus, DeviceServiceHealth, FinishNowResult, RollbackRequest,
-    RollbackResult, RolloutProgress, StaggerPolicy, confirm_full_rollout, finish_now,
-    get_deployment, get_deployment_service_health, get_devices_in_deployment, new_deployment,
-    rollback_release, rollout_progress, stagger_policy,
+    Deployment, DeploymentDeviceWithStatus, DeploymentWave, DeviceServiceHealth, FinishNowResult,
+    RollbackRequest, RollbackResult, RolloutProgress, StaggerPolicy, confirm_full_rollout,
+    finish_now, get_deployment, get_deployment_service_health, get_deployment_waves,
+    get_devices_in_deployment, new_deployment, rollback_release, rollout_progress, stagger_policy,
 };
 use crate::error::ApiError;
 use crate::middlewares::authorization;
@@ -99,11 +99,19 @@ fn parse_deployment_request(body: &[u8]) -> Result<Option<DeploymentRequest>, Ap
         .map_err(|e| ApiError::bad_request(format!("Invalid deployment request: {e}")))
 }
 
+#[derive(Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeploymentDevicesQuery {
+    /// Wave to list. Omit to list the initial group (wave 0).
+    pub wave: Option<i32>,
+}
+
 #[utoipa::path(
   get,
   path = "/releases/{release_id}/deployment/devices",
     params(
         ("release_id" = i32, Path),
+        DeploymentDevicesQuery,
     ),
   responses(
         (status = StatusCode::OK, body = Vec<DeploymentDeviceWithStatus>),
@@ -116,8 +124,9 @@ fn parse_deployment_request(body: &[u8]) -> Result<Option<DeploymentRequest>, Ap
 pub async fn api_get_deployment_devices(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Query(query): Query<DeploymentDevicesQuery>,
 ) -> Result<(StatusCode, Json<Vec<DeploymentDeviceWithStatus>>), StatusCode> {
-    let devices = get_devices_in_deployment(release_id, &state.pg_pool)
+    let devices = get_devices_in_deployment(release_id, query.wave.unwrap_or(0), &state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((StatusCode::OK, Json(devices)))
@@ -255,6 +264,7 @@ pub async fn api_get_stagger_policy(
         ("release_id" = i32, Path),
     ),
   responses(
+        (status = 400, description = "Release is yanked"),
         (status = 403, description = "Missing releases:write permission"),
         (status = StatusCode::OK, body = FinishNowResult),
   ),
@@ -314,6 +324,33 @@ pub async fn api_get_rollout_progress(
     Ok(Json(progress))
 }
 
+/// Wave-by-wave progress of a release's deployment (wave 0 is the canary).
+#[utoipa::path(
+    get,
+    path = "/releases/{release_id}/deployment/waves",
+    params(
+        ("release_id" = i32, Path),
+    ),
+    responses(
+        (status = StatusCode::OK, body = Vec<DeploymentWave>),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = TAG
+)]
+pub async fn api_get_deployment_waves(
+    Path(release_id): Path<i32>,
+    Extension(state): Extension<State>,
+) -> Result<Json<Vec<DeploymentWave>>, ApiError> {
+    let waves = get_deployment_waves(release_id, &state.pg_pool)
+        .await
+        .inspect_err(|e| {
+            tracing::error!("Failed to get deployment waves for release {release_id}: {e:?}");
+        })?;
+    Ok(Json(waves))
+}
+
 async fn current_user_email(state: &State, current_user: &CurrentUser) -> Option<String> {
     // Only used to attribute Slack notifications, so a lookup failure must not
     // block the operation itself.
@@ -334,6 +371,7 @@ async fn current_user_email(state: &State, current_user: &CurrentUser) -> Option
     path = "/releases/{release_id}/deployment/service-health",
     params(
         ("release_id" = i32, Path),
+        DeploymentDevicesQuery,
     ),
     responses(
         (status = StatusCode::OK, body = Vec<DeviceServiceHealth>),
@@ -346,8 +384,9 @@ async fn current_user_email(state: &State, current_user: &CurrentUser) -> Option
 pub async fn api_get_deployment_service_health(
     Path(release_id): Path<i32>,
     Extension(state): Extension<State>,
+    Query(query): Query<DeploymentDevicesQuery>,
 ) -> Result<(StatusCode, Json<Vec<DeviceServiceHealth>>), StatusCode> {
-    let health = get_deployment_service_health(release_id, &state.pg_pool)
+    let health = get_deployment_service_health(release_id, query.wave.unwrap_or(0), &state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok((StatusCode::OK, Json(health)))
