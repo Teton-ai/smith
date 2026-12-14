@@ -9895,6 +9895,88 @@ export const useUpdateNoteForDevice = <
 	);
 };
 
+export const useRejectDeviceHook = () => {
+	const rejectDevice = useClientMutator<void>();
+
+	return useCallback(
+		(deviceId: number, signal?: AbortSignal) => {
+			return rejectDevice({
+				url: `/devices/${deviceId}/reject`,
+				method: "POST",
+				signal,
+			});
+		},
+		[rejectDevice],
+	);
+};
+
+export const getRejectDeviceMutationKey = () => ["rejectDevice"] as const;
+
+export const useRejectDeviceMutationOptions = <
+	TError = void,
+	TContext = unknown,
+>(options?: {
+	mutation?: UseMutationOptions<
+		Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>,
+		TError,
+		RejectDeviceMutationVariables,
+		TContext
+	>;
+}): UseMutationOptions<
+	Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>,
+	TError,
+	RejectDeviceMutationVariables,
+	TContext
+> => {
+	const mutationKey = getRejectDeviceMutationKey();
+	const { mutation: mutationOptions } = options
+		? options.mutation &&
+			"mutationKey" in options.mutation &&
+			options.mutation.mutationKey
+			? options
+			: { ...options, mutation: { ...options.mutation, mutationKey } }
+		: { mutation: { mutationKey } };
+
+	const rejectDevice = useRejectDeviceHook();
+
+	const mutationFn: MutationFunction<
+		Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>,
+		RejectDeviceMutationVariables
+	> = (props) => {
+		const { deviceId } = props ?? {};
+
+		return rejectDevice(deviceId);
+	};
+
+	return { mutationFn, ...mutationOptions };
+};
+
+export type RejectDeviceMutationResult = NonNullable<
+	Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>
+>;
+
+export type RejectDeviceMutationError = void;
+export type RejectDeviceMutationVariables = { deviceId: number };
+
+export const useRejectDevice = <TError = void, TContext = unknown>(
+	options?: {
+		mutation?: UseMutationOptions<
+			Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>,
+			TError,
+			RejectDeviceMutationVariables,
+			TContext
+		>;
+	},
+	queryClient?: QueryClient,
+): UseMutationResult<
+	Awaited<ReturnType<ReturnType<typeof useRejectDeviceHook>>>,
+	TError,
+	RejectDeviceMutationVariables,
+	TContext
+> => {
+	return useMutation(useRejectDeviceMutationOptions(options), queryClient);
+};
+
 export const useGetDeviceReleaseHook = () => {
 	const getDeviceRelease = useClientMutator<DeviceRelease>();
 

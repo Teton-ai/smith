@@ -1,6 +1,7 @@
 import { useAuth0 } from "@auth0/auth0-react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertBanner, Button, LabelChip, Select, Toast } from "@teton/smith-ui";
+import { isAxiosError } from "axios";
 import {
 	AlertTriangle,
 	Calendar,
@@ -45,12 +46,12 @@ import {
 	type Release,
 	useApiGetStaggerPolicy,
 	useApproveDevice,
-	useDeleteDevice,
 	useGetDistributionRollouts,
 	useGetRecipes,
 	useGetRegistrationAccess,
 	useGetReleases,
 	useIssueCommandsToDevices,
+	useRejectDevice,
 	useUpdateDevicesTargetRelease,
 } from "../../api-client";
 import { useClientMutatorWithTotal } from "../../api-client-mutator";
@@ -330,7 +331,7 @@ const DevicesPage = () => {
 
 	const approveDeviceHook = useApproveDevice();
 	const { data: registrationAccess } = useGetRegistrationAccess();
-	const deleteDeviceHook = useDeleteDevice();
+	const rejectDeviceHook = useRejectDevice();
 
 	const deviceFilterParams = useMemo(
 		() => ({
@@ -1697,27 +1698,38 @@ const DevicesPage = () => {
 										) {
 											return;
 										}
-										Promise.all(
+										Promise.allSettled(
 											deviceIds.map((id) =>
-												deleteDeviceHook.mutateAsync({ deviceId: id }),
+												rejectDeviceHook.mutateAsync({ deviceId: id }),
 											),
-										)
-											.then(() => {
-												queryClient.invalidateQueries({
-													queryKey: devicesQueryKey,
-												});
+										).then((results) => {
+											const failure = results.find(
+												(result) => result.status === "rejected",
+											);
+											queryClient.invalidateQueries({
+												queryKey: devicesQueryKey,
+											});
+											if (failure) {
+												const status = isAxiosError(failure.reason)
+													? failure.reason.response?.status
+													: undefined;
 												setToast({
-													message: `${count} device${count > 1 ? "s" : ""} rejected and archived`,
-													type: "success",
-												});
-												setSelectedDeviceIds(new Set());
-											})
-											.catch(() => {
-												setToast({
-													message: "Failed to reject some devices",
+													message:
+														status === 403
+															? "You don't have permission to reject devices"
+															: status === 409
+																? "Previously approved devices cannot be rejected"
+																: "Failed to reject some devices",
 													type: "error",
 												});
+												return;
+											}
+											setToast({
+												message: `${count} device${count > 1 ? "s" : ""} rejected and archived`,
+												type: "success",
 											});
+											setSelectedDeviceIds(new Set());
+										});
 									}}
 								>
 									Reject
