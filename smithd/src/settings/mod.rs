@@ -11,6 +11,7 @@ mod plan;
 mod read;
 
 pub(crate) use apply::reload_driver;
+pub(crate) use ntp::clock_synced;
 
 use crate::commander::CommanderHandle;
 use crate::magic::MagicHandle;

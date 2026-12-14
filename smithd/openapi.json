@@ -14,6 +14,38 @@
     "version": "0.2.252"
   },
   "paths": {
+    "/clock": {
+      "get": {
+        "tags": [
+          "device"
+        ],
+        "summary": "Clock status",
+        "description": "Whether timedated reports the system clock as synchronized, read live on\nevery request. 500 when timedated cannot be read, which is distinct from\n`synced: false`.",
+        "operationId": "clock",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClockResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/downloads": {
       "post": {
         "tags": [
@@ -304,6 +336,17 @@
         ],
         "properties": {
           "updates_available": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ClockResponse": {
+        "type": "object",
+        "required": [
+          "synced"
+        ],
+        "properties": {
+          "synced": {
             "type": "boolean"
           }
         }

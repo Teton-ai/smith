@@ -32,6 +32,11 @@ pub struct LinkResponse {
     pub online: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct ClockResponse {
+    pub synced: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
 pub struct TunnelRequest {
     /// Local port to expose. Omitted → SSH (22).

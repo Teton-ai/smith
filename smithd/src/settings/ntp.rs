@@ -132,6 +132,15 @@ async fn read_synchronized(conn: &Connection) -> Result<bool> {
     Ok(timedate.ntp_synchronized().await?)
 }
 
+/// Live `NTPSynchronized` on a fresh system bus connection, for callers outside
+/// the settings actor.
+pub async fn clock_synced() -> Result<bool> {
+    let conn = Connection::system()
+        .await
+        .context("connecting to the system bus")?;
+    read_synchronized(&conn).await
+}
+
 /// NameHasOwner never bus-activates timesyncd, which must not start next to
 /// chrony.
 pub(super) async fn timesyncd_running(conn: &Connection) -> Result<bool> {

@@ -9,13 +9,14 @@
 //! it replaces, which allowed any local user to call every method.
 
 use super::{
-    CONTROL_SOCKET, CheckResponse, DownloadRequest, ErrorResponse, HoldRequest, LinkResponse,
-    MessageResponse, TunnelRequest, TunnelResponse,
+    CONTROL_SOCKET, CheckResponse, ClockResponse, DownloadRequest, ErrorResponse, HoldRequest,
+    LinkResponse, MessageResponse, TunnelRequest, TunnelResponse,
 };
 use crate::downloader::DownloaderHandle;
 use crate::filemanager::FileManagerHandle;
 use crate::police::{PoliceHandle, RebootStatus};
 use crate::postman::LinkUp;
+use crate::settings::clock_synced;
 use crate::shutdown::ShutdownSignals;
 use crate::tunnel::TunnelHandle;
 use crate::updater::UpdaterHandle;
@@ -67,6 +68,9 @@ where
 const WATCHDOG: &str = "watchdog";
 const UPDATER: &str = "updater";
 const DEVICE: &str = "device";
+
+/// A hung timedated must not hold the request open.
+const CLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Served over the Unix socket at [`CONTROL_SOCKET`], root only. Paths are
 /// relative to it, e.g. `curl --unix-socket /run/smithd/smithd.sock
@@ -286,6 +290,27 @@ async fn link(State(state): State<ControlState>) -> Json<LinkResponse> {
     })
 }
 
+/// Clock status
+///
+/// Whether timedated reports the system clock as synchronized, read live on
+/// every request. 500 when timedated cannot be read, which is distinct from
+/// `synced: false`.
+#[utoipa::path(
+    get,
+    path = "/clock",
+    tag = DEVICE,
+    responses(
+        (status = 200, body = ClockResponse),
+        (status = 500, body = ErrorResponse),
+    ),
+)]
+async fn clock() -> Result<Json<ClockResponse>, ApiError> {
+    let synced = tokio::time::timeout(CLOCK_TIMEOUT, clock_synced())
+        .await
+        .context("timedated did not answer in time")??;
+    Ok(Json(ClockResponse { synced }))
+}
+
 // Routes are registered through utoipa so a route cannot be served without
 // also appearing in the spec.
 
@@ -306,6 +331,7 @@ fn control_routes() -> OpenApiRouter<ControlState> {
         .routes(routes!(start_download))
         .routes(routes!(start_ota))
         .routes(routes!(link))
+        .routes(routes!(clock))
 }
 
 fn watchdog_router(police: PoliceHandle) -> Router {
