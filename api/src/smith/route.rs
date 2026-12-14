@@ -2,7 +2,7 @@ use crate::device::{
     RegistrationError, load_device_poll_state, resolve_target_release, save_last_ping_with_ip,
     save_release_id,
 };
-use crate::handlers::AuthedDevice;
+use crate::handlers::{AuthedDevice, UncheckedAuthedDevice};
 use crate::home::Saved;
 use crate::ip_address::{extract_client_ip, registration_client_ip};
 use crate::storage::{Storage, UploadMetrics};
@@ -114,7 +114,7 @@ async fn acquire_home_permit(
 )]
 pub async fn home(
     headers: HeaderMap,
-    device: AuthedDevice,
+    UncheckedAuthedDevice(device): UncheckedAuthedDevice,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(state): Extension<State>,
     body: Bytes,

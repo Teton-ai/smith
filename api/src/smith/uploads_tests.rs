@@ -1,4 +1,5 @@
 use super::*;
+use crate::handlers::UncheckedAuthedDevice;
 use axum::{
     Router,
     routing::{get, post, put},
@@ -747,7 +748,7 @@ async fn loopback_put_part_returns_408_and_releases_permit_on_stall_and_s3_timeo
             "/smith/upload-sessions/parts/:number",
             put({
                 let s3_url = s3_url.clone();
-                move |device: AuthedDevice,
+                move |UncheckedAuthedDevice(device): UncheckedAuthedDevice,
                       Extension(state): Extension<State>,
                       Path(number): Path<i32>,
                       request: axum::extract::Request| {
@@ -879,7 +880,7 @@ async fn loopback_put_part_408_propagates_through_streaming_proxy() -> anyhow::R
             "/smith/upload-sessions/parts/:number",
             put({
                 let s3_url = s3_url.clone();
-                move |device: AuthedDevice,
+                move |UncheckedAuthedDevice(device): UncheckedAuthedDevice,
                       Extension(state): Extension<State>,
                       Path(number): Path<i32>,
                       request: axum::extract::Request| {

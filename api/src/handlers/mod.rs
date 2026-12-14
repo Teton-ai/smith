@@ -19,6 +19,12 @@ pub struct AuthedDevice {
     pub serial_number: String,
 }
 
+/// Like `AuthedDevice`, but a JWT is trusted without checking that its device
+/// is still active. Only for handlers that check `is_active` themselves after
+/// shedding load, such as `/smith/home`.
+#[derive(Debug)]
+pub struct UncheckedAuthedDevice(pub AuthedDevice);
+
 /// A device authenticated by its long-lived opaque token only, never a JWT.
 /// Used to mint JWTs, so a JWT cannot be renewed with itself and outlive the
 /// token it came from.
@@ -76,6 +82,63 @@ pub(crate) async fn device_by_opaque_token(
     })
 }
 
+/// A revoked or archived device keeps a valid JWT until it expires, so a JWT
+/// only authenticates while its device is still approved, unarchived and holds
+/// a token.
+async fn jwt_device_is_active(pool: &sqlx::PgPool, id: i32) -> Result<bool, Response> {
+    sqlx::query_scalar!(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM device
+            WHERE
+                id = $1 AND
+                token IS NOT NULL AND
+                approved AND
+                NOT archived
+        ) AS "active!"
+        "#,
+        id
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|err| {
+        error!("Database error: {:?}", err);
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+async fn authenticate<S>(
+    parts: &mut Parts,
+    state: &S,
+    check_jwt_device_active: bool,
+) -> Result<AuthedDevice, Response>
+where
+    S: Send + Sync,
+{
+    let (token, state) = bearer_and_state(parts, state).await?;
+
+    // Try the token as a device JWT first; if it isn't a valid one, fall
+    // back to the opaque-token lookup below.
+    if let Ok(claims) = state.device_jwt_signer.verify(&token) {
+        let id = claims
+            .sub
+            .parse::<i32>()
+            .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+
+        if check_jwt_device_active && !jwt_device_is_active(&state.pg_pool, id).await? {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        }
+
+        return Ok(AuthedDevice {
+            id,
+            serial_number: claims.serial,
+        });
+    }
+
+    device_by_opaque_token(&state.pg_pool, &token).await
+}
+
 #[async_trait]
 impl<S> FromRequestParts<S> for AuthedDevice
 where
@@ -84,23 +147,21 @@ where
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let (token, state) = bearer_and_state(parts, state).await?;
+        authenticate(parts, state, true).await
+    }
+}
 
-        // Try the token as a device JWT first; if it isn't a valid one, fall
-        // back to the opaque-token lookup below.
-        if let Ok(claims) = state.device_jwt_signer.verify(&token) {
-            let id = claims
-                .sub
-                .parse::<i32>()
-                .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+#[async_trait]
+impl<S> FromRequestParts<S> for UncheckedAuthedDevice
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
 
-            return Ok(AuthedDevice {
-                id,
-                serial_number: claims.serial,
-            });
-        }
-
-        device_by_opaque_token(&state.pg_pool, &token).await
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        authenticate(parts, state, false)
+            .await
+            .map(UncheckedAuthedDevice)
     }
 }
 

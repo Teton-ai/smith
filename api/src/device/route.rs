@@ -5329,8 +5329,9 @@ mod approval_attribution {
 #[cfg(test)]
 mod device_revocation {
     use super::{record_device_approval, record_device_archival, record_device_revocation};
+    use crate::State;
     use crate::device::load_device_poll_state;
-    use crate::handlers::device_by_opaque_token;
+    use crate::handlers::{AuthedDevice, device_by_opaque_token};
     use axum::http::StatusCode;
     use sqlx::PgPool;
 
@@ -5476,6 +5477,45 @@ mod device_revocation {
                 Some(StatusCode::UNAUTHORIZED)
             );
             assert!(!is_active(&pool, id).await?);
+        }
+        Ok(())
+    }
+
+    async fn jwt_status(state: &State, jwt: &str) -> anyhow::Result<Option<StatusCode>> {
+        use axum::extract::FromRequestParts;
+        let (mut parts, ()) = axum::http::Request::builder()
+            .header("authorization", format!("Bearer {jwt}"))
+            .extension(state.clone())
+            .body(())?
+            .into_parts();
+        Ok(AuthedDevice::from_request_parts(&mut parts, &())
+            .await
+            .err()
+            .map(|response| response.status()))
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn revoke_and_archive_reject_existing_jwt(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let state = State::test_state(pool.clone())?;
+        let revoked = insert_approved_device(&pool, "jwt-revoked", "jwt-revoked-token").await?;
+        let archived = insert_approved_device(&pool, "jwt-archived", "jwt-archived-token").await?;
+        let revoked_jwt = state.device_jwt_signer.mint(revoked, "jwt-revoked")?;
+        let archived_jwt = state.device_jwt_signer.mint(archived, "jwt-archived")?;
+        assert_eq!(jwt_status(&state, &revoked_jwt).await?, None);
+        assert_eq!(jwt_status(&state, &archived_jwt).await?, None);
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, revoked, user).await?;
+        record_device_archival(&mut tx, archived, user).await?;
+        tx.commit().await?;
+
+        for jwt in [revoked_jwt, archived_jwt] {
+            assert_eq!(
+                jwt_status(&state, &jwt).await?,
+                Some(StatusCode::UNAUTHORIZED)
+            );
         }
         Ok(())
     }
