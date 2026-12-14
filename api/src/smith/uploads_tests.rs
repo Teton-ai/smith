@@ -115,8 +115,8 @@ async fn upload_plan(app: &Router, credential: &str, token: &str) -> anyhow::Res
 async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result<()> {
     let pool = PgPool::connect(&std::env::var("UPLOAD_TEST_DATABASE_URL")?).await?;
     let state = test_state(pool)?;
-    let credential = state.device_jwt_signer.mint(1, "one")?;
-    let foreign = state.device_jwt_signer.mint(2, "two")?;
+    let credential = state.device_jwt_signer.mint(1, "one", "one-token")?;
+    let foreign = state.device_jwt_signer.mint(2, "two", "two-token")?;
     let app = router(state.clone());
     let base = "/smith/upload-sessions";
     let response = call(&app, "POST", base, &credential, None, b"{}".to_vec()).await?;
@@ -405,7 +405,7 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
 async fn full_transfer_capacity_rejects_only_data_transfers() -> anyhow::Result<()> {
     let pool = PgPool::connect(&std::env::var("UPLOAD_TEST_DATABASE_URL")?).await?;
     let state = test_state(pool)?;
-    let credential = state.device_jwt_signer.mint(1, "one")?;
+    let credential = state.device_jwt_signer.mint(1, "one", "one-token")?;
     let app = router(state.clone())
         .route("/smith/upload", post(crate::smith::route::upload_file))
         .layer(Extension(state.clone()));
@@ -529,7 +529,7 @@ async fn status_gives_signed_cdn_part_urls_without_transfer_permits() -> anyhow:
     let cdn = "https://cdn.test/device-uploads";
     let pool = PgPool::connect(&std::env::var("UPLOAD_TEST_DATABASE_URL")?).await?;
     let state = test_state_with_cdn(pool, Some(cdn))?;
-    let credential = state.device_jwt_signer.mint(1, "one")?;
+    let credential = state.device_jwt_signer.mint(1, "one", "one-token")?;
     let app = router(state.clone());
     let _full = state.upload_permits.acquire_many(4).await?;
     let bytes: Vec<u8> = (0..PART_SIZE + 29).map(|n| (n % 251) as u8).collect();
@@ -687,7 +687,7 @@ async fn loopback_put_part_returns_408_and_releases_permit_on_stall_and_s3_timeo
 
     let mut state = test_state(PgPool::connect_lazy("postgres://127.0.0.1/unused")?)?;
     state.upload_permits = Arc::new(Semaphore::new(1));
-    let device_jwt = state.device_jwt_signer.mint(1, "1423925028380")?;
+    let device_jwt = state.device_jwt_signer.mint(1, "1423925028380", "unused")?;
     let upload_token = state.config.upload_token_key.sign(&UploadClaims {
         device_id: 1,
         bucket: "upload-assets".into(),
@@ -850,7 +850,7 @@ async fn loopback_put_part_408_propagates_through_streaming_proxy() -> anyhow::R
 
     let mut state = test_state(PgPool::connect_lazy("postgres://127.0.0.1/unused")?)?;
     state.upload_permits = Arc::new(Semaphore::new(1));
-    let device_jwt = state.device_jwt_signer.mint(1, "1423925028380")?;
+    let device_jwt = state.device_jwt_signer.mint(1, "1423925028380", "unused")?;
     let upload_token = state.config.upload_token_key.sign(&UploadClaims {
         device_id: 1,
         bucket: "upload-assets".into(),

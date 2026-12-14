@@ -5330,9 +5330,12 @@ mod approval_attribution {
 mod device_revocation {
     use super::{record_device_approval, record_device_archival, record_device_revocation};
     use crate::State;
-    use crate::device::load_device_poll_state;
+    use crate::auth::device_jwt::token_sha256;
+    use crate::device::{load_device_poll_state, register_device};
     use crate::handlers::{AuthedDevice, device_by_opaque_token};
+    use anyhow::Context;
     use axum::http::StatusCode;
+    use smith::utils::schema::DeviceRegistration;
     use sqlx::PgPool;
 
     async fn insert_approved_device(
@@ -5501,8 +5504,14 @@ mod device_revocation {
         let state = State::test_state(pool.clone())?;
         let revoked = insert_approved_device(&pool, "jwt-revoked", "jwt-revoked-token").await?;
         let archived = insert_approved_device(&pool, "jwt-archived", "jwt-archived-token").await?;
-        let revoked_jwt = state.device_jwt_signer.mint(revoked, "jwt-revoked")?;
-        let archived_jwt = state.device_jwt_signer.mint(archived, "jwt-archived")?;
+        let revoked_jwt =
+            state
+                .device_jwt_signer
+                .mint(revoked, "jwt-revoked", "jwt-revoked-token")?;
+        let archived_jwt =
+            state
+                .device_jwt_signer
+                .mint(archived, "jwt-archived", "jwt-archived-token")?;
         assert_eq!(jwt_status(&state, &revoked_jwt).await?, None);
         assert_eq!(jwt_status(&state, &archived_jwt).await?, None);
 
@@ -5517,6 +5526,48 @@ mod device_revocation {
                 Some(StatusCode::UNAUTHORIZED)
             );
         }
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn reregistration_does_not_revive_old_jwt(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let state = State::test_state(pool.clone())?;
+        let serial = "jwt-reregistered";
+        let device = insert_approved_device(&pool, serial, "old-token").await?;
+        let old_jwt = state.device_jwt_signer.mint(device, serial, "old-token")?;
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, device, user).await?;
+        record_device_approval(&mut tx, device, user).await?;
+        tx.commit().await?;
+        // Registration copies the default variables onto the device.
+        sqlx::query("INSERT INTO variable_preset (title, variables) VALUES ('DEFAULT', '[]')")
+            .execute(&pool)
+            .await?;
+        let registration = DeviceRegistration {
+            serial_number: serial.into(),
+            wifi_mac: String::new(),
+        };
+        let new_token = register_device(registration, &pool, state.config)
+            .await?
+            .token;
+        let new_jwt = state.device_jwt_signer.mint(device, serial, &new_token)?;
+
+        assert_eq!(
+            jwt_status(&state, &old_jwt).await?,
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(jwt_status(&state, &new_jwt).await?, None);
+
+        // `/smith/home` makes the same check against its poll state.
+        let poll_state = load_device_poll_state(device, &pool)
+            .await?
+            .context("device missing")?;
+        assert!(poll_state.is_active());
+        assert!(!poll_state.holds_token(Some(&token_sha256("old-token"))));
+        assert!(poll_state.holds_token(Some(&token_sha256(&new_token))));
         Ok(())
     }
 }

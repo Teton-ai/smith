@@ -135,7 +135,11 @@ pub async fn home(
     // pre-existing JWT must be cut off before queued commands leave) and feeds
     // settings auto-apply, target release, and release-id persistence.
     let poll_state = match load_device_poll_state(device.id, &state.pg_pool).await {
-        Ok(Some(poll_state)) if poll_state.is_active() => poll_state,
+        Ok(Some(poll_state))
+            if poll_state.is_active() && poll_state.holds_token(device.token_sha256.as_deref()) =>
+        {
+            poll_state
+        }
         Ok(_) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(err) => {
             error!("Failed to load device {} poll state: {err}", device.id);

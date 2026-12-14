@@ -16,6 +16,16 @@ pub struct DeviceClaims {
     pub iss: String,
     pub iat: u64,
     pub exp: u64,
+    /// SHA-256 (hex) of the opaque token this JWT was minted from. Revoking and
+    /// re-registering gives the device a new token, which must not revive JWTs
+    /// minted from the old one. Absent on JWTs minted before this claim
+    /// existed; those expire within the TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_sha256: Option<String>,
+}
+
+pub fn token_sha256(token: &str) -> String {
+    hex_encode(&Sha256::digest(token.as_bytes()))
 }
 
 /// Holds the encoding + decoding key for the device-JWT signing keypair,
@@ -71,7 +81,7 @@ impl DeviceJwtSigner {
         self.ttl_seconds
     }
 
-    pub fn mint(&self, device_id: i32, serial: &str) -> anyhow::Result<String> {
+    pub fn mint(&self, device_id: i32, serial: &str, opaque_token: &str) -> anyhow::Result<String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock before UNIX epoch")?
@@ -83,6 +93,7 @@ impl DeviceJwtSigner {
             iss: self.issuer.clone(),
             iat: now,
             exp: now + self.ttl_seconds,
+            token_sha256: Some(token_sha256(opaque_token)),
         };
 
         let mut header = Header::new(Algorithm::EdDSA);
