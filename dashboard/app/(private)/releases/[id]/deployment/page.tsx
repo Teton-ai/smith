@@ -1,4 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
+import { Badge } from "@teton/smith-ui";
 import {
 	Activity,
 	ArrowLeft,
@@ -10,12 +11,10 @@ import {
 	Rocket,
 	XCircle,
 } from "lucide-react";
-import moment from "moment";
 import { useEffect, useId, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import {
 	type Deployment,
-	type DeploymentDeviceWithStatus,
 	type Release,
 	useApiConfirmFullRollout,
 	useApiFinishNow,
@@ -24,12 +23,15 @@ import {
 	useApiGetRolloutProgress,
 	useGetDistributionReleases,
 	useGetRelease,
+	useGetReleaseServices,
 	usePromoteRelease,
 } from "@/app/api-client";
 import { Button } from "@/app/components/button";
 import { EmergencyConfirmModal } from "@/app/components/modal";
 import { RelativeTime } from "@/app/components/RelativeTime";
+import { deviceStateBadge } from "@/app/utils/deploymentWaves";
 import { requestErrorMessage } from "@/app/utils/release";
+import { DeploymentWaves } from "./DeploymentWaves";
 import {
 	type DeviceServiceHealth,
 	useDeploymentServiceHealth,
@@ -40,9 +42,16 @@ const formatClock = (date: string) =>
 
 /**
  * Counts every device currently targeting the release, so canaries show as
- * updated and a device moved to another release since drops out.
+ * updated and a device moved to another release since drops out. A yanked
+ * release gets no Finish now: the API would still open its remaining waves.
  */
-const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
+const StaggeredRolloutProgress = ({
+	releaseId,
+	yanked,
+}: {
+	releaseId: number;
+	yanked: boolean;
+}) => {
 	const queryClient = useQueryClient();
 	const [confirmOpen, setConfirmOpen] = useState(false);
 	const [finishError, setFinishError] = useState<string | null>(null);
@@ -117,7 +126,7 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 					</p>
 				)}
 			</div>
-			{waiting && (
+			{waiting && !yanked && (
 				<div className="mt-4">
 					<Button
 						variant="secondary"
@@ -161,11 +170,39 @@ const DeploymentStatusPage = () => {
 		});
 
 	const { data: devices = [], queryKey: devicesQueryKey } =
-		useApiGetDeploymentDevices(releaseId, {
+		useApiGetDeploymentDevices(releaseId, undefined, {
 			query: { refetchInterval: 5000 },
 		});
 
-	const { data: serviceHealth = [] } = useDeploymentServiceHealth(releaseId);
+	// The canary list above backs the confirmation logic; a selected rollout
+	// wave only changes which devices the table shows.
+	const [selectedWave, setSelectedWave] = useState<number | null>(null);
+	const showingRolloutWave = selectedWave !== null && selectedWave > 0;
+	const waveDevices = useApiGetDeploymentDevices(
+		releaseId,
+		{ wave: selectedWave ?? undefined },
+		{ query: { enabled: showingRolloutWave, refetchInterval: 5000 } },
+	);
+	const visibleDevices = showingRolloutWave
+		? (waveDevices.data ?? [])
+		: devices;
+
+	const serviceHealthQuery = useDeploymentServiceHealth(releaseId);
+	const waveServiceHealthQuery = useDeploymentServiceHealth(
+		releaseId,
+		selectedWave ?? 0,
+		showingRolloutWave,
+	);
+	const serviceHealth = serviceHealthQuery.data ?? [];
+	const waveServiceHealth = waveServiceHealthQuery.data ?? [];
+	// Until health has loaded, a missing report is unknown rather than missing.
+	const visibleHealthLoaded =
+		(showingRolloutWave ? waveServiceHealthQuery : serviceHealthQuery).data !==
+		undefined;
+	const { data: releaseServices = [] } = useGetReleaseServices(releaseId);
+	const watchdogServices = releaseServices.filter(
+		(service) => service.watchdog_sec != null,
+	);
 
 	const { data: distributionReleases = [] } = useGetDistributionReleases(
 		release?.distribution_id as number,
@@ -185,14 +222,19 @@ const DeploymentStatusPage = () => {
 			)
 		: undefined;
 
-	const serviceHealthByDevice = serviceHealth.reduce(
-		(acc, sh) => {
-			if (!acc[sh.device_id]) acc[sh.device_id] = [];
-			acc[sh.device_id].push(sh);
-			return acc;
-		},
-		{} as Record<number, DeviceServiceHealth[]>,
-	);
+	const groupByDevice = (health: DeviceServiceHealth[]) =>
+		health.reduce(
+			(acc, sh) => {
+				if (!acc[sh.device_id]) acc[sh.device_id] = [];
+				acc[sh.device_id].push(sh);
+				return acc;
+			},
+			{} as Record<number, DeviceServiceHealth[]>,
+		);
+	const serviceHealthByDevice = groupByDevice(serviceHealth);
+	const visibleHealthByDevice = showingRolloutWave
+		? groupByDevice(waveServiceHealth)
+		: serviceHealthByDevice;
 
 	const loading = releaseLoading;
 
@@ -274,31 +316,6 @@ const DeploymentStatusPage = () => {
 			},
 		},
 	});
-
-	const getDeviceStatus = (device: DeploymentDeviceWithStatus) => {
-		if (device.release_id === device.target_release_id) {
-			return {
-				status: "updated",
-				label: "Updated",
-				color: "text-green-700 bg-green-100 border-green-200",
-			};
-		}
-		if (
-			device.last_ping &&
-			moment(device.last_ping).isAfter(moment().subtract(3, "minutes"))
-		) {
-			return {
-				status: "updating",
-				label: "Updating...",
-				color: "text-blue-700 bg-blue-100 border-blue-200",
-			};
-		}
-		return {
-			status: "pending",
-			label: "Pending",
-			color: "text-gray-700 bg-gray-100 border-gray-200",
-		};
-	};
 
 	const getStatusIcon = (status: Deployment["status"]) => {
 		switch (status) {
@@ -493,7 +510,7 @@ const DeploymentStatusPage = () => {
 																? "All selected devices have been successfully updated!"
 																: "All canary devices have been successfully updated!"}
 													</p>
-													{release.release_candidate ? (
+													{release.yanked ? null : release.release_candidate ? (
 														<div className="mt-4 p-3 bg-orange-50 border border-orange-200 rounded-lg space-y-3">
 															<p className="text-sm text-orange-800">
 																<strong>Release Candidate:</strong> Promote this
@@ -634,7 +651,10 @@ const DeploymentStatusPage = () => {
 									</div>
 								)}
 							{deployment.status === "Done" && (
-								<StaggeredRolloutProgress releaseId={releaseId} />
+								<StaggeredRolloutProgress
+									releaseId={releaseId}
+									yanked={release.yanked}
+								/>
 							)}
 						</div>
 
@@ -652,14 +672,46 @@ const DeploymentStatusPage = () => {
 							</div>
 						)}
 
-						{devices.length > 0 && (
+						<div className="mt-6">
+							<DeploymentWaves
+								releaseId={releaseId}
+								releaseCandidate={release.release_candidate}
+								selectedWave={selectedWave}
+								onSelectWave={(wave) =>
+									setSelectedWave(wave === selectedWave ? null : wave)
+								}
+							/>
+						</div>
+
+						{(visibleDevices.length > 0 || showingRolloutWave) && (
 							<div className="mt-6">
 								<div className="flex items-center space-x-2 mb-4">
 									<Monitor className="w-5 h-5 text-gray-700" />
 									<h3 className="font-semibold text-gray-900">
-										Deployment Devices ({devices.length})
+										{showingRolloutWave
+											? `Wave ${selectedWave} Devices`
+											: "Deployment Devices"}{" "}
+										({visibleDevices.length})
 									</h3>
+									{selectedWave !== null && (
+										<button
+											type="button"
+											className="ml-auto text-sm text-blue-700 hover:underline"
+											onClick={() => setSelectedWave(null)}
+										>
+											Clear selection
+										</button>
+									)}
 								</div>
+								{showingRolloutWave && visibleDevices.length === 0 && (
+									<p className="text-sm text-gray-600">
+										{waveDevices.isPending
+											? "Loading devices..."
+											: waveDevices.isError
+												? "Could not load wave devices."
+												: "No devices in this wave."}
+									</p>
+								)}
 								<div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
 									<table className="min-w-full divide-y divide-gray-200">
 										<thead className="bg-gray-50">
@@ -685,8 +737,8 @@ const DeploymentStatusPage = () => {
 											</tr>
 										</thead>
 										<tbody className="bg-white divide-y divide-gray-200">
-											{devices.map((device) => {
-												const deviceStatus = getDeviceStatus(device);
+											{visibleDevices.map((device) => {
+												const badge = deviceStateBadge(device.state);
 												return (
 													<tr
 														key={device.device_id}
@@ -715,26 +767,32 @@ const DeploymentStatusPage = () => {
 															)}
 														</td>
 														<td className="px-4 py-3 text-sm">
-															<span
-																className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium border ${deviceStatus.color}`}
-															>
-																{deviceStatus.status === "updated" && (
-																	<CheckCircle2 className="w-3 h-3 mr-1" />
-																)}
-																{deviceStatus.status === "updating" && (
-																	<Loader2 className="w-3 h-3 mr-1 animate-spin" />
-																)}
-																{deviceStatus.status === "pending" && (
-																	<Clock className="w-3 h-3 mr-1" />
-																)}
-																{deviceStatus.label}
-															</span>
+															<Badge variant={badge.variant} pill>
+																{badge.label}
+															</Badge>
 														</td>
 														<td className="px-4 py-3 text-sm">
 															{(() => {
 																const health =
-																	serviceHealthByDevice[device.device_id];
-																if (!health || health.length === 0)
+																	visibleHealthByDevice[device.device_id] ?? [];
+																// Once on the release, a watchdog service without a
+																// report counts as unhealthy, so name it.
+																const unreported =
+																	visibleHealthLoaded &&
+																	device.release_id === releaseId
+																		? watchdogServices.filter(
+																				(service) =>
+																					!health.some(
+																						(sh) =>
+																							sh.release_service_id ===
+																							service.id,
+																					),
+																			)
+																		: [];
+																if (
+																	health.length === 0 &&
+																	unreported.length === 0
+																)
 																	return (
 																		<span className="text-xs text-gray-400">
 																			--
@@ -764,6 +822,11 @@ const DeploymentStatusPage = () => {
 																				</span>
 																			);
 																		})}
+																		{unreported.map((service) => (
+																			<Badge key={service.id}>
+																				{service.service_name}: no report
+																			</Badge>
+																		))}
 																	</div>
 																);
 															})()}
