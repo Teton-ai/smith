@@ -1,10 +1,17 @@
 import { useQueryClient } from "@tanstack/react-query";
 import {
+	Badge,
+	Panel,
+	SECTION_THEMES,
+	Button as UiButton,
+} from "@teton/smith-ui";
+import {
 	Activity,
 	ArrowLeft,
 	CheckCircle2,
 	Clock,
 	FastForward,
+	Layers,
 	Loader2,
 	Monitor,
 	Rocket,
@@ -20,6 +27,7 @@ import {
 	useApiConfirmFullRollout,
 	useApiFinishNow,
 	useApiGetDeploymentDevices,
+	useApiGetDeploymentWaves,
 	useApiGetReleaseDeployment,
 	useApiGetRolloutProgress,
 	useGetDistributionReleases,
@@ -29,6 +37,7 @@ import {
 import { Button } from "@/app/components/button";
 import { EmergencyConfirmModal } from "@/app/components/modal";
 import { RelativeTime } from "@/app/components/RelativeTime";
+import { deviceStateBadge } from "@/app/utils/deploymentWaves";
 import { requestErrorMessage } from "@/app/utils/release";
 import {
 	type DeviceServiceHealth,
@@ -140,6 +149,113 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 				onConfirm={() => finishNowHook.mutate({ releaseId })}
 			/>
 		</div>
+	);
+};
+
+const WAVE_COUNTS = [
+	["updated", "Updated"],
+	["updating", "Updating"],
+	["scheduled", "Scheduled"],
+	["offline", "Offline"],
+	["superseded", "Superseded"],
+] as const;
+
+/** Read-only wave summary; hidden when the API has no waves to report. */
+const DeploymentWaves = ({ releaseId }: { releaseId: number }) => {
+	const [selected, setSelected] = useState<number | null>(null);
+	const { data: waves, isError } = useApiGetDeploymentWaves(releaseId, {
+		query: { refetchInterval: 5000 },
+	});
+	const { data: devices, isLoading: devicesLoading } =
+		useApiGetDeploymentDevices(
+			releaseId,
+			{ wave: selected ?? 0 },
+			{ query: { enabled: selected !== null, refetchInterval: 5000 } },
+		);
+
+	if (isError || !waves?.length) return null;
+
+	return (
+		<Panel
+			icon={Layers}
+			title="Rollout waves"
+			theme={SECTION_THEMES.blue}
+			bodyClassName="p-0 overflow-x-auto"
+			className="mt-6"
+		>
+			<table className="min-w-full divide-y divide-gray-200 text-sm">
+				<thead className="bg-gray-50 text-xs text-gray-500 uppercase">
+					<tr>
+						<th className="px-4 py-2 text-left font-medium">Wave</th>
+						<th className="px-4 py-2 text-left font-medium">Opens</th>
+						<th className="px-4 py-2 text-right font-medium">Total</th>
+						{WAVE_COUNTS.map(([key, label]) => (
+							<th key={key} className="px-4 py-2 text-right font-medium">
+								{label}
+							</th>
+						))}
+					</tr>
+				</thead>
+				<tbody className="divide-y divide-gray-100">
+					{waves.map((wave) => (
+						<tr
+							key={wave.wave}
+							className={selected === wave.wave ? "bg-blue-50" : undefined}
+						>
+							<td className="px-4 py-2">
+								<UiButton
+									variant="ghost"
+									size="sm"
+									pressed={selected === wave.wave}
+									onClick={() =>
+										setSelected(selected === wave.wave ? null : wave.wave)
+									}
+								>
+									{wave.wave === 0 ? "Wave 0 (canary)" : `Wave ${wave.wave}`}
+								</UiButton>
+							</td>
+							<td className="px-4 py-2 text-gray-600">
+								<RelativeTime date={wave.opens_at} />
+							</td>
+							<td className="px-4 py-2 text-right font-medium">{wave.total}</td>
+							{WAVE_COUNTS.map(([key]) => (
+								<td key={key} className="px-4 py-2 text-right text-gray-700">
+									{wave[key]}
+								</td>
+							))}
+						</tr>
+					))}
+				</tbody>
+			</table>
+			{selected !== null && (
+				<div className="border-t border-gray-200 p-4">
+					{devicesLoading ? (
+						<p className="text-sm text-gray-500">Loading devices...</p>
+					) : !devices?.length ? (
+						<p className="text-sm text-gray-500">No devices in this wave.</p>
+					) : (
+						<ul className="divide-y divide-gray-100">
+							{devices.map((device) => {
+								const badge = deviceStateBadge(device.state);
+								return (
+									<li
+										key={device.device_id}
+										className="flex items-center justify-between py-2 text-sm"
+									>
+										<span className="font-mono text-gray-900">
+											{device.serial_number}
+										</span>
+										<Badge variant={badge.variant} pill>
+											{badge.label}
+										</Badge>
+									</li>
+								);
+							})}
+						</ul>
+					)}
+				</div>
+			)}
+		</Panel>
 	);
 };
 
@@ -651,6 +767,8 @@ const DeploymentStatusPage = () => {
 								</p>
 							</div>
 						)}
+
+						<DeploymentWaves releaseId={releaseId} />
 
 						{devices.length > 0 && (
 							<div className="mt-6">
