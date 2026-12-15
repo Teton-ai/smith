@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO deployment_devices (deployment_id, device_id, wave, opens_at, reached_at)\n         SELECT $1, d.id, COALESCE(u.wave, 1), COALESCE(d.target_release_eligible_at, NOW()),\n                CASE WHEN u.id IS NULL THEN NOW() END\n         FROM device d\n         LEFT JOIN UNNEST($2::int[], $3::int[]) AS u(id, wave) ON d.id = u.id\n         WHERE d.id = ANY($4)\n         ON CONFLICT (deployment_id, device_id) DO UPDATE\n            SET wave = EXCLUDED.wave, opens_at = EXCLUDED.opens_at,\n                reached_at = COALESCE(deployment_devices.reached_at, EXCLUDED.reached_at)\n            WHERE deployment_devices.wave <> 0",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4Array",
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dfb5593df398d36a300873ef7864d79521adcf86ca162e72a9cc9a97bbf90918"
+}
