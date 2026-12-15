@@ -3,6 +3,7 @@ import { Badge } from "@teton/smith-ui";
 import {
 	Activity,
 	ArrowLeft,
+	ArrowUpCircle,
 	CheckCircle2,
 	Clock,
 	FastForward,
@@ -12,8 +13,8 @@ import {
 	XCircle,
 } from "lucide-react";
 import moment from "moment";
-import { useEffect, useId, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { useEffect, useState } from "react";
+import { Link, useParams } from "react-router";
 import {
 	type Deployment,
 	type Release,
@@ -26,13 +27,13 @@ import {
 	useGetDistributionReleases,
 	useGetRelease,
 	useGetReleaseServices,
-	usePromoteRelease,
 } from "@/app/api-client";
 import { Button } from "@/app/components/button";
 import { EmergencyConfirmModal } from "@/app/components/modal";
 import { RelativeTime } from "@/app/components/RelativeTime";
 import { deviceStateBadge } from "@/app/utils/deploymentWaves";
 import { requestErrorMessage } from "@/app/utils/release";
+import { PromoteReleaseModal, stableVersionOf } from "../PromoteReleaseModal";
 import { DeploymentWaves } from "./DeploymentWaves";
 import {
 	type DeviceServiceHealth,
@@ -156,12 +157,10 @@ const StaggeredRolloutProgress = ({
 
 const DeploymentStatusPage = () => {
 	const params = useParams();
-	const navigate = useNavigate();
 	const releaseId = parseInt(params.id as string);
 	const queryClient = useQueryClient();
 	const [elapsedTime, setElapsedTime] = useState(0);
-	const [promoteVersion, setPromoteVersion] = useState("");
-	const promoteVersionId = useId();
+	const [promoteOpen, setPromoteOpen] = useState(false);
 	const [confirmError, setConfirmError] = useState<string | null>(null);
 
 	const { data: release, isLoading: releaseLoading } = useGetRelease(releaseId);
@@ -210,7 +209,7 @@ const DeploymentStatusPage = () => {
 		},
 	);
 
-	const baseVersion = release?.version?.replace(/-rc.*$/, "") ?? "";
+	const baseVersion = stableVersionOf(release?.version ?? "");
 	const alreadyPromoted = release?.release_candidate
 		? distributionReleases.find(
 				(r: Release) =>
@@ -322,14 +321,6 @@ const DeploymentStatusPage = () => {
 		},
 	});
 
-	const promoteReleaseHook = usePromoteRelease({
-		mutation: {
-			onSuccess: (newReleaseId) => {
-				navigate(`/releases/${newReleaseId}`);
-			},
-		},
-	});
-
 	const getStatusIcon = (status: Deployment["status"]) => {
 		switch (status) {
 			case "InProgress":
@@ -378,59 +369,31 @@ const DeploymentStatusPage = () => {
 	// A yanked release must not be promoted either.
 	const rcPromotion =
 		release?.release_candidate && !release.yanked ? (
-			<div className="mt-4 p-3 bg-orange-50 border border-orange-200 rounded-lg space-y-3">
-				<p className="text-sm text-orange-800">
-					<strong>Release Candidate:</strong> Promote this to a stable release
-					to deploy it to the whole fleet.
+			<div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+				<p>
+					{alreadyPromoted ? (
+						<>
+							Promoted as{" "}
+							<Link
+								to={`/releases/${alreadyPromoted.id}`}
+								className="underline font-medium"
+							>
+								v{alreadyPromoted.version}
+							</Link>
+							.
+						</>
+					) : (
+						"Promote it to a stable release to roll it out to the whole fleet."
+					)}
 				</p>
-				{alreadyPromoted && (
-					<p className="text-sm text-orange-700">
-						A stable release for this version already exists:{" "}
-						<Link
-							to={`/releases/${alreadyPromoted.id}`}
-							className="underline font-medium"
-						>
-							v{alreadyPromoted.version}
-						</Link>
-					</p>
-				)}
-				<div className="flex items-end gap-2">
-					<div className="flex-1">
-						<label
-							htmlFor={promoteVersionId}
-							className="block text-xs font-medium text-gray-700 mb-1"
-						>
-							New release version
-						</label>
-						<input
-							id={promoteVersionId}
-							type="text"
-							placeholder={release.version.replace(/-rc.*$/, "")}
-							value={promoteVersion}
-							onChange={(e) => setPromoteVersion(e.target.value)}
-							className="w-full px-2.5 py-1.5 text-sm bg-white text-gray-900 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500 placeholder:text-gray-400"
-						/>
-					</div>
+				{!alreadyPromoted && (
 					<Button
-						loading={promoteReleaseHook.isPending}
-						disabled={!promoteVersion.trim()}
-						icon={
-							!promoteReleaseHook.isPending ? (
-								<Rocket className="w-4 h-4" />
-							) : undefined
-						}
-						onClick={() => {
-							promoteReleaseHook.mutate({
-								releaseId,
-								data: { version: promoteVersion.trim() },
-							});
-						}}
+						icon={<ArrowUpCircle className="w-4 h-4" />}
+						onClick={() => setPromoteOpen(true)}
 					>
-						{promoteReleaseHook.isPending
-							? "Promoting..."
-							: "Promote to Release"}
+						Promote
 					</Button>
-				</div>
+				)}
 			</div>
 		) : null;
 
@@ -461,6 +424,12 @@ const DeploymentStatusPage = () => {
 					<span className="text-sm font-medium">Back to Release</span>
 				</Link>
 			</div>
+
+			<PromoteReleaseModal
+				release={release}
+				open={promoteOpen}
+				onClose={() => setPromoteOpen(false)}
+			/>
 
 			<div className="bg-white rounded-lg border border-gray-200 p-6">
 				<div className="flex items-start justify-between mb-6">

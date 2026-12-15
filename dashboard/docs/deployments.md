@@ -59,7 +59,7 @@ Let the RC run on these devices for as long as your process requires — hours, 
 
 ### Step 5 — Promote the RC to a stable release
 
-Once you are satisfied with the RC, promote it to a stable release from the **Releases** page. This removes the RC flag and makes the release eligible for fleet-wide rollout.
+Once you are satisfied with the RC, choose **Promote** on its release page or deployment page. This creates a stable release with the same packages and services, named after the RC without its `-rc` suffix unless you change it. The new release starts as a draft; publish it to make it eligible for fleet-wide rollout.
 
 The devices already running the RC continue running it uninterrupted — promotion does not trigger any updates on its own.
 
