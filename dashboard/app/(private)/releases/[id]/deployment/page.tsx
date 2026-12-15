@@ -161,7 +161,7 @@ const DeploymentStatusPage = () => {
 		});
 
 	const { data: devices = [], queryKey: devicesQueryKey } =
-		useApiGetDeploymentDevices(releaseId, {
+		useApiGetDeploymentDevices(releaseId, undefined, {
 			query: { refetchInterval: 5000 },
 		});
 
