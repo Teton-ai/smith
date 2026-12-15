@@ -10,6 +10,7 @@ const STATE_BADGE: Record<
 	scheduled: { variant: "gray", label: "Scheduled" },
 	offline: { variant: "yellow", label: "Offline" },
 	superseded: { variant: "purple", label: "Superseded" },
+	timed_out: { variant: "orange", label: "Timed out" },
 };
 
 /** Falls back to "Unknown" so a state added to the API later can't break the page. */

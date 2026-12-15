@@ -16,6 +16,7 @@ import {
 	ChevronRight,
 	Cpu,
 	HardDrive,
+	Loader2,
 	Minus,
 	Monitor,
 	Package,
@@ -30,6 +31,7 @@ import { useNavigate, useParams } from "react-router";
 import {
 	type Package as PackageType,
 	type Release,
+	useApiGetDistributionDeployments,
 	useCreateDistributionRelease,
 	useGetDistributionById,
 	useGetDistributionLatestRelease,
@@ -78,7 +80,8 @@ interface ReleaseRowProps {
 	compareMode: boolean;
 	isSelected: boolean;
 	selectionLabel: string | null;
-	isDeployed: boolean;
+	/** A release is deploying from its canaries until its rollout completes. */
+	deployState: "deploying" | "latest" | null;
 	onSelect: (id: number) => void;
 }
 
@@ -87,7 +90,7 @@ const ReleaseRow = React.memo(function ReleaseRow({
 	compareMode,
 	isSelected,
 	selectionLabel,
-	isDeployed,
+	deployState,
 	onSelect,
 }: ReleaseRowProps) {
 	const inner = (
@@ -113,9 +116,15 @@ const ReleaseRow = React.memo(function ReleaseRow({
 						<h4 className="font-medium text-gray-900 truncate">
 							{release.version}
 						</h4>
-						{isDeployed && (
+						{deployState === "deploying" && (
+							<Badge variant="blue" pill className="inline-flex items-center">
+								<Loader2 className="w-3 h-3 mr-1 animate-spin" />
+								Deploying
+							</Badge>
+						)}
+						{deployState === "latest" && (
 							<Badge variant="green" pill>
-								Deployed
+								Latest
 							</Badge>
 						)}
 						{release.draft && (
@@ -205,8 +214,21 @@ const DistributionDetailPage = () => {
 			ltsOnly ? { lts: true } : undefined,
 		);
 
-	const { data: deployedRelease } =
+	const { data: latestRelease } =
 		useGetDistributionLatestRelease(distributionId);
+	const { data: deployments = [] } = useApiGetDistributionDeployments(
+		distributionId,
+		{ query: { refetchInterval: 10_000 } },
+	);
+	const deployingReleaseIds = useMemo(
+		() =>
+			new Set(
+				deployments
+					.filter((d) => d.status === "InProgress")
+					.map((d) => d.release_id),
+			),
+		[deployments],
+	);
 
 	// Use the most recent stable release as the base for new drafts
 	const baseRelease = allReleases.find(isStableRelease) || allReleases[0];
@@ -697,7 +719,13 @@ const DistributionDetailPage = () => {
 												? "B"
 												: null
 									}
-									isDeployed={deployedRelease?.id === release.id}
+									deployState={
+										deployingReleaseIds.has(release.id)
+											? "deploying"
+											: latestRelease?.id === release.id
+												? "latest"
+												: null
+									}
 									onSelect={toggleCompareSelection}
 								/>
 							);

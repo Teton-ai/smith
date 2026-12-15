@@ -182,6 +182,17 @@ async fn deploy_release(
             return Ok(());
         }
 
+        // The deployment stays in progress while the rollout's waves open.
+        if deployment.confirmed_at.is_some() {
+            match deployment.times_out_at {
+                Some(times_out_at) => println!(
+                    "Full rollout confirmed. Devices update in waves; the deployment completes once they have, or at {times_out_at}."
+                ),
+                None => println!("Full rollout confirmed. Devices update in waves."),
+            }
+            return Ok(());
+        }
+
         // If status is "failed" or any other terminal state, we can exit early
         if status == DeploymentStatus::Failed {
             return Err(anyhow::anyhow!("Deployment failed"));

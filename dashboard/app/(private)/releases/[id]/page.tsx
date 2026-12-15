@@ -16,6 +16,7 @@ import {
 	AlertTriangle,
 	ArrowLeft,
 	ArrowUp,
+	ArrowUpCircle,
 	Box,
 	Calendar,
 	ChevronsUpDown,
@@ -71,6 +72,7 @@ import {
 	requestErrorMessage,
 	rollbackCandidates,
 } from "@/app/utils/release";
+import { PromoteReleaseModal } from "./PromoteReleaseModal";
 
 const getArchVariant = (architecture: string): BadgeVariant => {
 	switch (architecture.toLowerCase()) {
@@ -120,6 +122,7 @@ const ReleaseDetailPage = () => {
 	const [yankReason, setYankReason] = useState("");
 	const [rollbackAfterYank, setRollbackAfterYank] = useState(true);
 	const [showRollbackModal, setShowRollbackModal] = useState(false);
+	const [showPromoteModal, setShowPromoteModal] = useState(false);
 	const [rollbackTargetId, setRollbackTargetId] = useState<number | null>(null);
 	const [toast, setToast] = useState<ToastState | null>(null);
 	const [upgradingPackages, setUpgradingPackages] = useState<Set<number>>(
@@ -805,7 +808,16 @@ const ReleaseDetailPage = () => {
 							</Button>
 						) : (
 							<>
-								{!release?.release_candidate && (
+								{release.release_candidate ? (
+									<Button
+										variant="soft"
+										tone="blue"
+										icon={<ArrowUpCircle className="w-4 h-4" />}
+										onClick={() => setShowPromoteModal(true)}
+									>
+										Promote
+									</Button>
+								) : (
 									<Button
 										variant="soft"
 										tone="purple"
@@ -848,6 +860,12 @@ const ReleaseDetailPage = () => {
 					</div>
 				</div>
 			</Card>
+
+			<PromoteReleaseModal
+				release={release}
+				open={showPromoteModal}
+				onClose={() => setShowPromoteModal(false)}
+			/>
 
 			{release.yanked && (
 				<div className="bg-red-50 border border-red-200 rounded-lg p-4 flex items-start space-x-3">

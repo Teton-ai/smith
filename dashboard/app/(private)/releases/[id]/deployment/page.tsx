@@ -3,6 +3,7 @@ import { Badge } from "@teton/smith-ui";
 import {
 	Activity,
 	ArrowLeft,
+	ArrowUpCircle,
 	CheckCircle2,
 	Clock,
 	FastForward,
@@ -11,26 +12,28 @@ import {
 	Rocket,
 	XCircle,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import moment from "moment";
+import { useEffect, useState } from "react";
+import { Link, useParams } from "react-router";
 import {
 	type Deployment,
 	type Release,
 	useApiConfirmFullRollout,
 	useApiFinishNow,
 	useApiGetDeploymentDevices,
+	useApiGetDeploymentWaves,
 	useApiGetReleaseDeployment,
 	useApiGetRolloutProgress,
 	useGetDistributionReleases,
 	useGetRelease,
 	useGetReleaseServices,
-	usePromoteRelease,
 } from "@/app/api-client";
 import { Button } from "@/app/components/button";
 import { EmergencyConfirmModal } from "@/app/components/modal";
 import { RelativeTime } from "@/app/components/RelativeTime";
 import { deviceStateBadge } from "@/app/utils/deploymentWaves";
 import { requestErrorMessage } from "@/app/utils/release";
+import { PromoteReleaseModal, stableVersionOf } from "../PromoteReleaseModal";
 import { DeploymentWaves } from "./DeploymentWaves";
 import {
 	type DeviceServiceHealth,
@@ -154,12 +157,10 @@ const StaggeredRolloutProgress = ({
 
 const DeploymentStatusPage = () => {
 	const params = useParams();
-	const navigate = useNavigate();
 	const releaseId = parseInt(params.id as string);
 	const queryClient = useQueryClient();
 	const [elapsedTime, setElapsedTime] = useState(0);
-	const [promoteVersion, setPromoteVersion] = useState("");
-	const promoteVersionId = useId();
+	const [promoteOpen, setPromoteOpen] = useState(false);
 	const [confirmError, setConfirmError] = useState<string | null>(null);
 
 	const { data: release, isLoading: releaseLoading } = useGetRelease(releaseId);
@@ -208,7 +209,7 @@ const DeploymentStatusPage = () => {
 		},
 	);
 
-	const baseVersion = release?.version?.replace(/-rc.*$/, "") ?? "";
+	const baseVersion = stableVersionOf(release?.version ?? "");
 	const alreadyPromoted = release?.release_candidate
 		? distributionReleases.find(
 				(r: Release) =>
@@ -258,10 +259,27 @@ const DeploymentStatusPage = () => {
 		return health.every((sh) => sh.active_state === "active");
 	};
 
+	// A confirmed stable rollout stays in progress until its waves finish.
+	const confirmed = !!deployment?.confirmed_at;
+	const rolloutInProgress = deployment?.status === "InProgress" && confirmed;
+
+	const { data: waves = [] } = useApiGetDeploymentWaves(releaseId, {
+		query: { refetchInterval: 5000 },
+	});
+	const waveTotals = waves.reduce(
+		(acc, w) => ({
+			devices: acc.devices + w.total - w.superseded,
+			updated: acc.updated + w.updated,
+			timedOut: acc.timedOut + w.timed_out,
+		}),
+		{ devices: 0, updated: 0, timedOut: 0 },
+	);
+
 	const isCanaryComplete = () => {
 		if (
 			!deployment ||
 			deployment.status !== "InProgress" ||
+			confirmed ||
 			devices.length === 0
 		) {
 			return false;
@@ -300,14 +318,6 @@ const DeploymentStatusPage = () => {
 				queryClient.invalidateQueries({ queryKey: devicesQueryKey });
 			},
 			onError: (error) => setConfirmError(requestErrorMessage(error)),
-		},
-	});
-
-	const promoteReleaseHook = usePromoteRelease({
-		mutation: {
-			onSuccess: (newReleaseId) => {
-				navigate(`/releases/${newReleaseId}`);
-			},
 		},
 	});
 
@@ -356,6 +366,37 @@ const DeploymentStatusPage = () => {
 		}
 	};
 
+	// A yanked release must not be promoted either.
+	const rcPromotion =
+		release?.release_candidate && !release.yanked ? (
+			<div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+				<p>
+					{alreadyPromoted ? (
+						<>
+							Promoted as{" "}
+							<Link
+								to={`/releases/${alreadyPromoted.id}`}
+								className="underline font-medium"
+							>
+								v{alreadyPromoted.version}
+							</Link>
+							.
+						</>
+					) : (
+						"Promote it to a stable release to roll it out to the whole fleet."
+					)}
+				</p>
+				{!alreadyPromoted && (
+					<Button
+						icon={<ArrowUpCircle className="w-4 h-4" />}
+						onClick={() => setPromoteOpen(true)}
+					>
+						Promote
+					</Button>
+				)}
+			</div>
+		) : null;
+
 	if (loading) {
 		return (
 			<div className="flex items-center justify-center h-32">
@@ -383,6 +424,12 @@ const DeploymentStatusPage = () => {
 					<span className="text-sm font-medium">Back to Release</span>
 				</Link>
 			</div>
+
+			<PromoteReleaseModal
+				release={release}
+				open={promoteOpen}
+				onClose={() => setPromoteOpen(false)}
+			/>
 
 			<div className="bg-white rounded-lg border border-gray-200 p-6">
 				<div className="flex items-start justify-between mb-6">
@@ -471,11 +518,13 @@ const DeploymentStatusPage = () => {
 														: "text-gray-900"
 											}`}
 										>
-											{deployment.status === "InProgress"
-												? "Deployment in Progress"
-												: deployment.status === "Done"
-													? "Deployment Complete"
-													: "Deployment Status"}
+											{rolloutInProgress
+												? "Rollout in Progress"
+												: deployment.status === "InProgress"
+													? "Deployment in Progress"
+													: deployment.status === "Done"
+														? "Deployment Complete"
+														: "Deployment Status"}
 										</h3>
 									</div>
 								</div>
@@ -488,7 +537,23 @@ const DeploymentStatusPage = () => {
 												: "text-gray-800"
 									}`}
 								>
-									{deployment.status === "InProgress" && (
+									{rolloutInProgress && (
+										<div className="space-y-2">
+											<p className="font-medium">Full rollout confirmed</p>
+											<p>
+												The canaries passed and the rest of the fleet is
+												updating in waves. The deployment completes once every
+												online device has updated, or{" "}
+												{deployment.times_out_at
+													? `at ${moment(deployment.times_out_at).format("HH:mm")} (${moment(deployment.times_out_at).fromNow()})`
+													: "at its timeout"}
+												. Devices that haven't updated by then are marked as
+												timed out; they keep their target and update when they
+												can.
+											</p>
+										</div>
+									)}
+									{deployment.status === "InProgress" && !confirmed && (
 										<div className="space-y-2">
 											<p className="font-medium">
 												{release.release_candidate
@@ -504,92 +569,34 @@ const DeploymentStatusPage = () => {
 																? "All selected devices have been successfully updated!"
 																: "All canary devices have been successfully updated!"}
 													</p>
-													{release.yanked ? null : release.release_candidate ? (
-														<div className="mt-4 p-3 bg-orange-50 border border-orange-200 rounded-lg space-y-3">
-															<p className="text-sm text-orange-800">
-																<strong>Release Candidate:</strong> Promote this
-																to a stable release to deploy it to the whole
-																fleet.
-															</p>
-															{alreadyPromoted && (
-																<p className="text-sm text-orange-700">
-																	A stable release for this version already
-																	exists:{" "}
-																	<Link
-																		to={`/releases/${alreadyPromoted.id}`}
-																		className="underline font-medium"
-																	>
-																		v{alreadyPromoted.version}
-																	</Link>
-																</p>
-															)}
-															<div className="flex items-end gap-2">
-																<div className="flex-1">
-																	<label
-																		htmlFor={promoteVersionId}
-																		className="block text-xs font-medium text-gray-700 mb-1"
-																	>
-																		New release version
-																	</label>
-																	<input
-																		id={promoteVersionId}
-																		type="text"
-																		placeholder={release.version.replace(
-																			/-rc.*$/,
-																			"",
-																		)}
-																		value={promoteVersion}
-																		onChange={(e) =>
-																			setPromoteVersion(e.target.value)
+													{release.release_candidate
+														? rcPromotion
+														: !release.yanked && (
+																<div className="mt-4">
+																	<Button
+																		loading={confirmFullRolloutHook.isPending}
+																		icon={
+																			!confirmFullRolloutHook.isPending ? (
+																				<CheckCircle2 className="w-4 h-4" />
+																			) : undefined
 																		}
-																		className="w-full px-2.5 py-1.5 text-sm bg-white text-gray-900 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500 placeholder:text-gray-400"
-																	/>
+																		onClick={() => {
+																			confirmFullRolloutHook.mutate({
+																				releaseId,
+																			});
+																		}}
+																	>
+																		{confirmFullRolloutHook.isPending
+																			? "Confirming..."
+																			: "Confirm Full Rollout"}
+																	</Button>
+																	{confirmError && (
+																		<p className="mt-2 text-sm text-red-700">
+																			{confirmError}
+																		</p>
+																	)}
 																</div>
-																<Button
-																	loading={promoteReleaseHook.isPending}
-																	disabled={!promoteVersion.trim()}
-																	icon={
-																		!promoteReleaseHook.isPending ? (
-																			<Rocket className="w-4 h-4" />
-																		) : undefined
-																	}
-																	onClick={() => {
-																		promoteReleaseHook.mutate({
-																			releaseId,
-																			data: { version: promoteVersion.trim() },
-																		});
-																	}}
-																>
-																	{promoteReleaseHook.isPending
-																		? "Promoting..."
-																		: "Promote to Release"}
-																</Button>
-															</div>
-														</div>
-													) : (
-														<div className="mt-4">
-															<Button
-																loading={confirmFullRolloutHook.isPending}
-																icon={
-																	!confirmFullRolloutHook.isPending ? (
-																		<CheckCircle2 className="w-4 h-4" />
-																	) : undefined
-																}
-																onClick={() => {
-																	confirmFullRolloutHook.mutate({ releaseId });
-																}}
-															>
-																{confirmFullRolloutHook.isPending
-																	? "Confirming..."
-																	: "Confirm Full Rollout"}
-															</Button>
-															{confirmError && (
-																<p className="mt-2 text-sm text-red-700">
-																	{confirmError}
-																</p>
 															)}
-														</div>
-													)}
 												</>
 											) : (
 												<>
@@ -608,12 +615,21 @@ const DeploymentStatusPage = () => {
 									)}
 									{deployment.status === "Done" && (
 										<div className="space-y-2">
-											<p className="font-medium">All phases complete!</p>
-											<p>
-												The release has been successfully deployed. All devices
-												in this distribution will update to v{release.version}{" "}
-												as their group opens and they come online.
+											<p className="font-medium">
+												{waveTotals.updated} of {waveTotals.devices} devices
+												updated to v{release.version}
+												{waveTotals.timedOut > 0 &&
+													`, ${waveTotals.timedOut} timed out`}
+												.
 											</p>
+											{waveTotals.timedOut > 0 && (
+												<p>
+													Timed out devices hadn't updated when the deployment
+													completed. They keep their target and update when they
+													can, but this result doesn't change.
+												</p>
+											)}
+											{rcPromotion}
 										</div>
 									)}
 									{deployment.status === "Failed" && (
@@ -629,6 +645,7 @@ const DeploymentStatusPage = () => {
 							</div>
 
 							{deployment.status === "InProgress" &&
+								!confirmed &&
 								!isCanaryComplete() &&
 								!release.release_candidate && (
 									<div className="border border-gray-200 bg-gray-50 rounded-lg p-4">
@@ -644,27 +661,13 @@ const DeploymentStatusPage = () => {
 										</p>
 									</div>
 								)}
-							{deployment.status === "Done" && (
+							{rolloutInProgress && (
 								<StaggeredRolloutProgress
 									releaseId={releaseId}
 									yanked={release.yanked}
 								/>
 							)}
 						</div>
-
-						{deployment.status === "InProgress" && (
-							<div className="mt-6 p-4 bg-yellow-50 border border-yellow-200 rounded-lg">
-								<p className="text-sm text-yellow-800">
-									<strong>Note:</strong> This page will automatically refresh
-									every 5 seconds to show the latest status.{" "}
-									{isCanaryComplete()
-										? release.release_candidate
-											? "All selected devices are running this release candidate."
-											: "Please confirm full rollout to proceed."
-										: "You can safely navigate away and return later."}
-								</p>
-							</div>
-						)}
 
 						<div className="mt-6">
 							<DeploymentWaves

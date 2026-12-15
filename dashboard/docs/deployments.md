@@ -59,7 +59,7 @@ Let the RC run on these devices for as long as your process requires — hours, 
 
 ### Step 5 — Promote the RC to a stable release
 
-Once you are satisfied with the RC, promote it to a stable release from the **Releases** page. This removes the RC flag and makes the release eligible for fleet-wide rollout.
+Once you are satisfied with the RC, choose **Promote** on its release page or deployment page. This creates a stable release with the same packages and services, named after the RC without its `-rc` suffix unless you change it. The new release starts as a draft; publish it to make it eligible for fleet-wide rollout.
 
 The devices already running the RC continue running it uninterrupted — promotion does not trigger any updates on its own.
 
@@ -87,6 +87,12 @@ Confirming a full rollout does not move every device at once. When a whole site 
 - **The latest action wins.** Setting a device's release by hand, a rollback, or a newer rollout replaces any pending schedule for that device.
 
 The deployment page shows a **Phase 3: Staggered rollout** section after confirm, with how many devices are scheduled, eligible and updated, when the next group opens and when the last one does. **Finish now** opens every remaining group at once; it asks for confirmation because some departments may have trouble updating all their devices together, and it is meant for emergencies only. Finishing early is posted to the deployment Slack channel.
+
+### Completion
+
+A deployment stays in progress until its rollout completes: once no device is waiting for its group or online without the release yet, or at its timeout, whichever comes first. The timeout is twice the stagger window after confirm, and at least an hour. Offline devices don't hold a rollout open. Devices that haven't updated by then are marked **Timed out**; they keep their target and update when they can, but the deployment's result doesn't change. A release candidate's deployment completes the same way, starting when it is created.
+
+The distribution page marks a release as **Deploying** while its deployment is in progress, from canaries to completion.
 
 ### Deploy to Selected
 

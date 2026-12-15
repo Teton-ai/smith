@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT id, release_id, status AS \"status!: DeploymentStatus\", updated_at, created_at\n            FROM deployment WHERE release_id = $1\n            ",
+  "query": "UPDATE deployment\n           SET confirmed_at = NOW(), times_out_at = NOW() + make_interval(mins => $2), updated_at = NOW()\n           WHERE id = $1\n           RETURNING id, release_id, status AS \"status!: DeploymentStatus\", confirmed_at, times_out_at, updated_at, created_at",
   "describe": {
     "columns": [
       {
@@ -32,17 +32,28 @@
       },
       {
         "ordinal": 3,
-        "name": "updated_at",
+        "name": "confirmed_at",
         "type_info": "Timestamptz"
       },
       {
         "ordinal": 4,
+        "name": "times_out_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 5,
+        "name": "updated_at",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 6,
         "name": "created_at",
         "type_info": "Timestamptz"
       }
     ],
     "parameters": {
       "Left": [
+        "Int4",
         "Int4"
       ]
     },
@@ -50,9 +61,11 @@
       false,
       false,
       false,
+      true,
+      true,
       false,
       false
     ]
   },
-  "hash": "51ee66b44eaedc30d2558f1f824700514a4cbd7437ee14f4babe00a3331cb089"
+  "hash": "f8364be57d7d79295919f4c127870681f73fb0d230562787e560b7ef7b54f33b"
 }
