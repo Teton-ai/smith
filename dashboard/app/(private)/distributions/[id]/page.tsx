@@ -81,7 +81,7 @@ interface ReleaseRowProps {
 	isSelected: boolean;
 	selectionLabel: string | null;
 	/** A release is deploying from its canaries until its rollout completes. */
-	deployState: "deploying" | "deployed" | null;
+	deployState: "deploying" | "latest" | null;
 	onSelect: (id: number) => void;
 }
 
@@ -122,9 +122,9 @@ const ReleaseRow = React.memo(function ReleaseRow({
 								Deploying
 							</Badge>
 						)}
-						{deployState === "deployed" && (
+						{deployState === "latest" && (
 							<Badge variant="green" pill>
-								Deployed
+								Latest
 							</Badge>
 						)}
 						{release.draft && (
@@ -214,7 +214,7 @@ const DistributionDetailPage = () => {
 			ltsOnly ? { lts: true } : undefined,
 		);
 
-	const { data: deployedRelease } =
+	const { data: latestRelease } =
 		useGetDistributionLatestRelease(distributionId);
 	const { data: deployments = [] } = useApiGetDistributionDeployments(
 		distributionId,
@@ -722,8 +722,8 @@ const DistributionDetailPage = () => {
 									deployState={
 										deployingReleaseIds.has(release.id)
 											? "deploying"
-											: deployedRelease?.id === release.id
-												? "deployed"
+											: latestRelease?.id === release.id
+												? "latest"
 												: null
 									}
 									onSelect={toggleCompareSelection}
