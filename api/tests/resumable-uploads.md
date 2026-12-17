@@ -46,7 +46,7 @@ Set `UPLOAD_TOKEN_SECRET` to a random secret with at least 32 bytes. `make init`
 
 Deploy the upload endpoints before enabling resumable transfers in clients. Keep the existing whole-file route available during rollout. Clients can use it when the upload API is unavailable. No upload database migration is required.
 
-`POST /smith/upload-sessions` accepts `key`, `size_bytes`, lowercase SHA-256 `checksum`, and optional `sensitive`. It uses the existing bucket selection and returns an S3 `upload_id`, `token`, and `part_size` of 5 MiB. Files must contain 1 to 512,000,000 bytes. The signed token binds the authenticated device, bucket, key, upload ID, size, checksum, and 24-hour expiry.
+`POST /smith/upload-sessions` accepts `key`, `size_bytes`, lowercase SHA-256 `checksum`, and optional `sensitive`. The object is stored under `devices/{device_id}/{key}`; use the returned `url` as the authoritative object location. It uses the existing bucket selection and returns an S3 `upload_id`, `token`, and `part_size` of 5 MiB. Files must contain 1 to 512,000,000 bytes. The signed token binds the authenticated device, bucket, key, upload ID, size, checksum, and 24-hour expiry.
 
 Send the token in `x-upload-token` with device authentication for each subsequent request. Keep tokens and signed storage URLs out of logs.
 

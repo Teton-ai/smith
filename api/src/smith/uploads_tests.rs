@@ -36,6 +36,29 @@ fn router_at(state: State, prefix: &str) -> Router {
         .layer(Extension(state))
 }
 
+#[tokio::test]
+async fn legacy_upload_rejects_traversal_before_storage() -> anyhow::Result<()> {
+    use tower::ServiceExt;
+
+    let state = test_state(PgPool::connect_lazy("postgres://127.0.0.1/unused")?)?;
+    let credential = state.device_jwt_signer.mint(1, "one")?;
+    let app = Router::new()
+        .route("/smith/upload", post(crate::smith::route::upload_file))
+        .layer(Extension(state));
+    let response = app
+        .oneshot(
+            axum::http::Request::post("/smith/upload")
+                .header("authorization", format!("Bearer {credential}"))
+                .header("content-type", "multipart/form-data; boundary=x")
+                .body(axum::body::Body::from(
+                    "--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"../x\"\r\n\r\nabc\r\n--x--\r\n",
+                ))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
 async fn call(
     app: &Router,
     method: &str,
@@ -124,6 +147,7 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
     let checksum = format!("{:x}", Sha256::digest(&bytes));
     for sensitive in [false, true] {
         let key = format!("clips/{}.mp4", uuid::Uuid::new_v4());
+        let storage_key = format!("devices/1/{key}");
         let identity = serde_json::json!({"key":key,"size_bytes":bytes.len(),"checksum":checksum,"sensitive":sensitive});
         assert_eq!(
             call(&app, "POST", base, "", None, serde_json::to_vec(&identity)?)
@@ -233,10 +257,10 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
         };
         // Covers a lost storage completion reply.
         if sensitive {
-            let parts = Storage::list_upload_parts(bucket, &key, &opened.upload_id).await?;
+            let parts = Storage::list_upload_parts(bucket, &storage_key, &opened.upload_id).await?;
             Storage::complete_multipart(
                 bucket,
-                &key,
+                &storage_key,
                 &opened.upload_id,
                 parts
                     .into_iter()
@@ -261,15 +285,57 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
                 .await?,
             )
             .await?;
-            assert_eq!(result["url"], format!("s3://{bucket}/{key}"));
+            assert_eq!(result["url"], format!("s3://{bucket}/{storage_key}"));
         }
-        assert_eq!(Storage::download_from_s3(bucket, &key).await?, bytes);
+        assert_eq!(
+            Storage::download_from_s3(bucket, &storage_key).await?,
+            bytes
+        );
         let finished = upload_plan(&app, &credential, &opened.token).await?;
-        assert_eq!(finished.url, Some(format!("s3://{bucket}/{key}")));
+        assert_eq!(finished.url, Some(format!("s3://{bucket}/{storage_key}")));
+
+        let other_bytes = b"another device's upload";
+        let other_checksum = format!("{:x}", Sha256::digest(other_bytes));
+        let other_identity = serde_json::json!({"key":key,"size_bytes":other_bytes.len(),"checksum":other_checksum,"sensitive":sensitive});
+        let other_opened = open_upload(&app, &foreign, &other_identity).await?;
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("{base}/parts/1"),
+                &foreign,
+                Some(&other_opened.token),
+                other_bytes.to_vec()
+            )
+            .await?
+            .status(),
+            StatusCode::OK
+        );
+        let other_completed: serde_json::Value = response_json(
+            call(
+                &app,
+                "POST",
+                &format!("{base}/complete"),
+                &foreign,
+                Some(&other_opened.token),
+                vec![],
+            )
+            .await?,
+        )
+        .await?;
+        assert_eq!(
+            other_completed["url"],
+            format!("s3://{bucket}/devices/2/{key}")
+        );
+        assert_eq!(
+            Storage::download_from_s3(bucket, &storage_key).await?,
+            bytes
+        );
     }
     let body = b"replacement upload";
     for missing_on_complete in [false, true] {
         let key = format!("missing/{}", uuid::Uuid::new_v4());
+        let storage_key = format!("devices/1/{key}");
         let identity = serde_json::json!({"key":key,"size_bytes":body.len(),"checksum":format!("{:x}",Sha256::digest(body))});
         let opened = open_upload(&app, &credential, &identity).await?;
         if missing_on_complete {
@@ -287,7 +353,7 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
                 StatusCode::OK
             );
         }
-        Storage::abort_multipart("upload-assets", &key, &opened.upload_id).await?;
+        Storage::abort_multipart("upload-assets", &storage_key, &opened.upload_id).await?;
         for (method, path, data) in [
             ("GET", "/status", vec![]),
             ("PUT", "/parts/1", body.to_vec()),
@@ -342,7 +408,7 @@ async fn stateless_routes_verify_tokens_parts_and_completion() -> anyhow::Result
             StatusCode::OK
         );
         assert_eq!(
-            Storage::download_from_s3("upload-assets", &key).await?,
+            Storage::download_from_s3("upload-assets", &storage_key).await?,
             body
         );
     }
@@ -456,7 +522,10 @@ async fn full_transfer_capacity_rejects_only_data_transfers() -> anyhow::Result<
         .await?,
     )
     .await?;
-    assert_eq!(completed["url"], format!("s3://upload-assets/{key}"));
+    assert_eq!(
+        completed["url"],
+        format!("s3://upload-assets/devices/1/{key}")
+    );
     let other = serde_json::json!({"key":format!("capacity/{}", uuid::Uuid::new_v4()),"size_bytes":3,"checksum":"a".repeat(64)});
     assert_eq!(
         open_upload(&app, &credential, &other).await?.part_size,
@@ -538,6 +607,7 @@ async fn status_gives_signed_cdn_part_urls_without_transfer_permits() -> anyhow:
         (true, "sensitive", "upload-sensitive"),
     ] {
         let key = format!("cdn/{}.mp4", uuid::Uuid::new_v4());
+        let storage_key = format!("devices/1/{key}");
         let identity = serde_json::json!({"key":key,"size_bytes":bytes.len(),"checksum":checksum,"sensitive":sensitive});
         let opened = open_upload(&app, &credential, &identity).await?;
         let listed = upload_plan(&app, &credential, &opened.token).await?;
@@ -557,6 +627,7 @@ async fn status_gives_signed_cdn_part_urls_without_transfer_permits() -> anyhow:
                 part.url.starts_with(&format!("{cdn}/{prefix}/")),
                 "{prefix} part URL"
             );
+            assert!(part.url.contains(&format!("/{storage_key}?")));
             assert!(
                 part.url
                     .contains(&format!("partNumber={}", part.part_number))
@@ -583,7 +654,7 @@ async fn status_gives_signed_cdn_part_urls_without_transfer_permits() -> anyhow:
             .await?,
         )
         .await?;
-        assert_eq!(completed["url"], format!("s3://{bucket}/{key}"));
+        assert_eq!(completed["url"], format!("s3://{bucket}/{storage_key}"));
     }
     Ok(())
 }
@@ -658,7 +729,7 @@ async fn client_contract_resumes_across_real_smith_routes() -> anyhow::Result<()
     assert_eq!(*attempts.lock().await, vec![1, 2, 2]);
     let expected: Vec<u8> = (0..PART_SIZE + 27).map(|n| (n % 251) as u8).collect();
     assert_eq!(
-        Storage::download_from_s3("upload-sensitive", &key).await?,
+        Storage::download_from_s3("upload-sensitive", &format!("devices/1/{key}")).await?,
         expected
     );
     server.abort();
