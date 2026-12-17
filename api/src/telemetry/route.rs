@@ -440,7 +440,7 @@ mod tests {
     fn forward_forces_the_device_serial_label() {
         let client_config = VictoriaMetricsClient {
             client: reqwest::Client::new(),
-            url: "http://vm.example/api/v1/import/prometheus".to_owned(),
+            url: "https://vm.example/api/v1/import/prometheus".to_owned(),
         };
         let body = Bytes::from_static(b"up{serial_number=\"ALICE123\"} 1\n");
         let request = forward_request(
@@ -470,7 +470,7 @@ mod tests {
     fn forward_keeps_existing_query_and_encodes_the_serial() {
         let client_config = VictoriaMetricsClient {
             client: reqwest::Client::new(),
-            url: "http://vm.example/api/v1/import/prometheus?extra_label=env=prod".to_owned(),
+            url: "https://vm.example/api/v1/import/prometheus?extra_label=env=prod".to_owned(),
         };
         let request = forward_request(
             &client_config,
