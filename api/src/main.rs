@@ -73,6 +73,7 @@ mod storage;
 mod telemetry;
 mod upload_token;
 mod user;
+mod watchdog;
 
 #[derive(Clone, Debug)]
 pub struct State {
@@ -595,6 +596,7 @@ async fn start_main_server(
         .routes(routes!(smith::route::register_device))
         .routes(routes!(smith::route::home))
         .routes(routes!(smith::route::restart_poll))
+        .routes(routes!(watchdog::route::post_incident).layer(DefaultBodyLimit::max(256 * 1024)))
         .routes(routes!(telemetry::route::modem))
         .routes(routes!(telemetry::route::victoria))
         .routes(routes!(smith::route::upload_file))
