@@ -1,6 +1,7 @@
 use crate::State;
 use crate::handlers::AuthedDevice;
 use crate::home::add_commands;
+use crate::middlewares::authorization;
 use crate::relay::{self, Direction, Kind};
 use crate::user::CurrentUser;
 use axum::{
@@ -34,6 +35,19 @@ const MAX_BATCH_LINES: usize = 200;
 const START_LOG_STREAM_CMD_ID: i32 = -10;
 const STOP_LOG_STREAM_CMD_ID: i32 = -11;
 
+/// Opening a stream queues `StreamLogs` on the user's behalf, so it needs the
+/// same gate as any other command dispatch.
+fn authorize_log_stream(
+    current_user: &CurrentUser,
+    command: &SafeCommandRequest,
+) -> Result<(), StatusCode> {
+    if authorization::authorize_commands(current_user, std::slice::from_ref(command)) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
 #[derive(Deserialize)]
 pub struct WsAuthQuery {
     token: String,
@@ -55,6 +69,7 @@ const LOGSTREAM_TAG: &str = "logstream";
     ),
     responses(
         (status = StatusCode::SWITCHING_PROTOCOLS, description = "WebSocket connection established"),
+        (status = StatusCode::FORBIDDEN, description = "Missing commands:basic permission"),
         (status = StatusCode::NOT_FOUND, description = "Device not found"),
     ),
     security(
@@ -92,6 +107,24 @@ pub async fn dashboard_logs_ws(
         }
     };
 
+    let current_user = CurrentUser::build(&state.pg_pool, &state.authorization, user_id)
+        .await
+        .map_err(|e| {
+            error!("Failed to build current user: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    let session_id = Uuid::new_v4();
+    let command = SafeCommandRequest {
+        id: START_LOG_STREAM_CMD_ID,
+        command: SafeCommandTx::StreamLogs {
+            session_id: session_id.to_string(),
+            service_name: service_name.clone(),
+        },
+        continue_on_error: false,
+    };
+    authorize_log_stream(&current_user, &command)?;
+
     let device = sqlx::query!(
         "SELECT id FROM device WHERE serial_number = $1",
         device_serial
@@ -104,8 +137,6 @@ pub async fn dashboard_logs_ws(
     })?
     .ok_or(StatusCode::NOT_FOUND)?;
 
-    let session_id = Uuid::new_v4();
-
     info!(
         "Dashboard requesting logs for device {} service {} - session {}",
         device_serial, service_name, session_id
@@ -116,7 +147,7 @@ pub async fn dashboard_logs_ws(
             socket,
             session_id,
             device_serial,
-            service_name,
+            command,
             device.id,
             user_id,
             state,
@@ -128,7 +159,7 @@ async fn handle_dashboard_ws(
     socket: WebSocket,
     session_id: Uuid,
     device_serial: String,
-    service_name: String,
+    command: SafeCommandRequest,
     device_id: i32,
     user_id: i32,
     state: State,
@@ -158,15 +189,6 @@ async fn handle_dashboard_ws(
             relay::close_session(&state.pg_pool, &session_id).await;
             return;
         }
-    };
-
-    let command = SafeCommandRequest {
-        id: START_LOG_STREAM_CMD_ID,
-        command: SafeCommandTx::StreamLogs {
-            session_id: session_id.to_string(),
-            service_name: service_name.clone(),
-        },
-        continue_on_error: false,
     };
 
     if let Err(e) = add_commands(&device_serial, vec![command], &state.pg_pool, Some(user_id)).await
@@ -393,4 +415,56 @@ async fn send_json(
     payload: &Value,
 ) -> bool {
     ws_tx.send(Message::Text(payload.to_string())).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::middlewares::authorization::AuthorizationConfig;
+    use sqlx::PgPool;
+
+    fn stream_logs_command() -> SafeCommandRequest {
+        SafeCommandRequest {
+            id: START_LOG_STREAM_CMD_ID,
+            command: SafeCommandTx::StreamLogs {
+                session_id: Uuid::new_v4().to_string(),
+                service_name: "test-service".to_string(),
+            },
+            continue_on_error: false,
+        }
+    }
+
+    #[test]
+    fn log_stream_requires_commands_basic_permission() -> anyhow::Result<()> {
+        let roles = AuthorizationConfig::new(include_str!("../../roles.toml"))?;
+        let command = stream_logs_command();
+
+        assert_eq!(
+            authorize_log_stream(&CurrentUser::with_role(&roles, "no-such-role"), &command),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(
+            authorize_log_stream(&CurrentUser::with_role(&roles, "default"), &command),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn log_stream_rejects_user_without_a_role(pool: PgPool) -> anyhow::Result<()> {
+        let roles = AuthorizationConfig::new(include_str!("../../roles.toml"))?;
+        let user_id: i32 = sqlx::query_scalar(
+            "INSERT INTO auth.users (auth0_user_id) VALUES ('no-role') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let current_user = CurrentUser::build(&pool, &roles, user_id).await?;
+
+        assert_eq!(
+            authorize_log_stream(&current_user, &stream_logs_command()),
+            Err(StatusCode::FORBIDDEN)
+        );
+        Ok(())
+    }
 }
