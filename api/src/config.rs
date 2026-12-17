@@ -282,24 +282,68 @@ pub struct Config {
     pub upload_token_key: crate::upload_token::UploadTokenKey,
 }
 
-/// Builds the M2M-sub -> holder map from one env var per known holder. Missing
-/// (unset in dev/CI, where no App API integration is exercised) only warns,
-/// matching how every other optional integration in this file behaves
-/// (`VictoriaMetricsClient`, `ip_api_key`, ...); a misconfigured production
-/// deploy is caught operationally (App API's ledger calls 403) rather than by
-/// refusing to boot the whole API over one holder's credentials.
-fn known_holders_from_env() -> HashMap<String, String> {
+/// Builds the M2M-sub -> holder map from `APP_API_M2M_CLIENT_ID` (primary EU
+/// App API holder `"app_api"`) plus optional `ADDITIONAL_KNOWN_HOLDERS`
+/// (comma-separated `<holder>=<client_id>` pairs, e.g. `app_api_us=<id>` for
+/// regional App API cells).
+///
+/// Missing `APP_API_M2M_CLIENT_ID` (unset in dev/CI) only warns; malformed or
+/// conflicting `ADDITIONAL_KNOWN_HOLDERS` fails startup so two regions can
+/// never accidentally share a ledger holder or overwrite a client mapping.
+fn parse_known_holders(
+    app_api_client_id: Option<&str>,
+    additional: Option<&str>,
+) -> anyhow::Result<HashMap<String, String>> {
     let mut holders = HashMap::new();
-    match env::var("APP_API_M2M_CLIENT_ID") {
-        Ok(client_id) => {
+    let mut seen_holder_names = std::collections::HashSet::new();
+
+    match app_api_client_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(client_id) => {
             holders.insert(format!("{client_id}@clients"), "app_api".to_string());
+            seen_holder_names.insert("app_api".to_string());
         }
-        Err(_) => warn!(
+        None => warn!(
             "APP_API_M2M_CLIENT_ID is not set: App API's ledger calls (acquire/release/reconcile, \
              POST /networks with `reference`) will all 403"
         ),
     }
-    holders
+
+    if let Some(raw) = additional {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (holder, client_id) = entry.split_once('=').ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid ADDITIONAL_KNOWN_HOLDERS entry '{entry}': expected '<holder>=<client_id>'"
+                )
+            })?;
+            let holder = holder.trim();
+            let client_id = client_id.trim();
+            anyhow::ensure!(
+                !holder.is_empty() && !client_id.is_empty(),
+                "Invalid ADDITIONAL_KNOWN_HOLDERS entry '{entry}': holder and client_id must be non-empty"
+            );
+            let sub = if client_id.ends_with("@clients") {
+                client_id.to_string()
+            } else {
+                format!("{client_id}@clients")
+            };
+            anyhow::ensure!(
+                seen_holder_names.insert(holder.to_string()),
+                "Duplicate holder '{holder}' in ADDITIONAL_KNOWN_HOLDERS: each regional cell must use a distinct holder name"
+            );
+            anyhow::ensure!(
+                holders.insert(sub.clone(), holder.to_string()).is_none(),
+                "Duplicate M2M client '{sub}' in ADDITIONAL_KNOWN_HOLDERS: each holder must use a distinct Auth0 M2M client"
+            );
+        }
+    }
+
+    Ok(holders)
+}
+
+fn known_holders_from_env() -> anyhow::Result<HashMap<String, String>> {
+    let app_api = env::var("APP_API_M2M_CLIENT_ID").ok();
+    let additional = env::var("ADDITIONAL_KNOWN_HOLDERS").ok();
+    parse_known_holders(app_api.as_deref(), additional.as_deref())
 }
 
 fn parse_max_concurrent_uploads(value: Option<&str>) -> anyhow::Result<usize> {
@@ -314,8 +358,47 @@ fn parse_max_concurrent_uploads(value: Option<&str>) -> anyhow::Result<usize> {
 
 #[cfg(test)]
 mod upload_limit_tests {
-    use super::{parse_device_upload_cdn_url, parse_max_concurrent_uploads};
+    use super::{parse_device_upload_cdn_url, parse_known_holders, parse_max_concurrent_uploads};
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn parses_primary_and_additional_known_holders() {
+        let map = parse_known_holders(
+            Some("eu-client-id"),
+            Some("app_api_us=us-client-id, app_api_uk=uk-client-id@clients,"),
+        )
+        .unwrap();
+
+        assert_eq!(map.len(), 3);
+        assert_eq!(
+            map.get("eu-client-id@clients").map(String::as_str),
+            Some("app_api")
+        );
+        assert_eq!(
+            map.get("us-client-id@clients").map(String::as_str),
+            Some("app_api_us")
+        );
+        assert_eq!(
+            map.get("uk-client-id@clients").map(String::as_str),
+            Some("app_api_uk")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_holder_or_client_in_additional_known_holders() {
+        assert!(parse_known_holders(Some("eu-id"), Some("app_api=us-id")).is_err());
+        assert!(parse_known_holders(Some("eu-id"), Some("app_api_us=eu-id")).is_err());
+        assert!(
+            parse_known_holders(Some("eu-id"), Some("app_api_us=us-id,app_api_us=us-id-2"))
+                .is_err()
+        );
+        assert!(
+            parse_known_holders(Some("eu-id"), Some("app_api_us=us-id,app_api_uk=us-id")).is_err()
+        );
+        assert!(parse_known_holders(Some("eu-id"), Some("malformed")).is_err());
+        assert!(parse_known_holders(Some("eu-id"), Some("=us-id")).is_err());
+        assert!(parse_known_holders(Some("eu-id"), Some("app_api_us=")).is_err());
+    }
 
     #[test]
     fn device_upload_cdn_url_is_an_http_url_or_absent() {
@@ -430,7 +513,7 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(3600),
-            known_holders: known_holders_from_env(),
+            known_holders: known_holders_from_env()?,
             network_gc_interval_seconds: env::var("NETWORK_GC_INTERVAL_SECONDS")
                 .ok()
                 .and_then(|s| s.parse().ok())
