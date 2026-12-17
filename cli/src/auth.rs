@@ -83,8 +83,6 @@ pub async fn login(config: &Config, open: bool) -> anyhow::Result<()> {
             .json::<TokenResponse>()
             .await?;
 
-        println!("{:?}", resp);
-
         if let (Some(access_token), Some(refresh_token)) = (resp.access_token, resp.refresh_token) {
             let current_profile = config.current_profile.clone();
 
