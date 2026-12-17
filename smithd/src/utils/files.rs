@@ -1,10 +1,15 @@
 use crate::utils::schema::{RoamTuning, WantedSettings};
 use anyhow::{Context, Result, anyhow};
 use fs2::FileExt;
-use nix::unistd::{Gid, Uid, User, chown};
+use nix::fcntl::{OFlag, open, openat, renameat};
+use nix::sys::stat::{Mode, fstat, mkdirat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags, User, fchown, unlinkat};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
@@ -12,151 +17,214 @@ use tokio::process::Command;
 use tokio::task;
 use tracing::{debug, error, info, warn};
 
-pub async fn ensure_ssh_dir(login: &str) -> Result<(PathBuf, u32, u32)> {
+fn open_ssh_dir(home: &Path, uid: u32, gid: u32) -> Result<OwnedFd> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let home_fd = open(home, flags, Mode::empty())
+        .with_context(|| format!("opening home directory {}", home.display()))?;
+
+    match mkdirat(&home_fd, ".ssh", Mode::from_bits_truncate(0o700)) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::EEXIST) => {}
+        Err(err) => return Err(err).context("creating .ssh directory"),
+    }
+
+    let ssh_fd = match openat(&home_fd, ".ssh", flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR) => {
+            anyhow::bail!(
+                "refusing {}: not a directory or a symlink",
+                home.join(".ssh").display()
+            );
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("opening {}", home.join(".ssh").display()));
+        }
+    };
+    let metadata = fstat(&ssh_fd).context("checking .ssh directory ownership")?;
+    if metadata.st_uid != uid && metadata.st_uid != 0 {
+        anyhow::bail!(
+            "refusing {}: owned by uid {}, expected uid {} or 0",
+            home.join(".ssh").display(),
+            metadata.st_uid,
+            uid
+        );
+    }
+
+    let ssh_file = File::from(ssh_fd);
+    ssh_file
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
+        .context("setting .ssh directory permissions")?;
+    fchown(
+        &ssh_file,
+        Some(Uid::from_raw(uid)),
+        Some(Gid::from_raw(gid)),
+    )
+    .context("setting .ssh directory ownership")?;
+
+    Ok(ssh_file.into())
+}
+
+fn resolve_ssh_dir(login: &str) -> Result<(OwnedFd, u32, u32)> {
+    let entry = User::from_name(login)
+        .with_context(|| format!("looking up user {login}"))?
+        .ok_or_else(|| anyhow!("user {login} not found"))?;
+
+    let uid = entry.uid.as_raw();
+    let gid = entry.gid.as_raw();
+    let canonical_home = entry
+        .dir
+        .canonicalize()
+        .with_context(|| format!("canonicalizing home directory {}", entry.dir.display()))?;
+    if !canonical_home.starts_with("/home") {
+        anyhow::bail!("refusing to touch {:?}", canonical_home);
+    }
+
+    let ssh_fd = open_ssh_dir(&canonical_home, uid, gid)?;
+    Ok((ssh_fd, uid, gid))
+}
+
+pub async fn ensure_ssh_dir(login: &str) -> Result<()> {
     let login = login.to_owned();
 
-    let (ssh, uid, gid) = task::spawn_blocking(move || -> Result<(PathBuf, u32, u32)> {
-        use std::fs;
+    let (ssh_fd, _, _) = task::spawn_blocking(move || resolve_ssh_dir(&login)).await??;
+    drop(ssh_fd);
+    Ok(())
+}
 
-        let entry = User::from_name(&login)
-            .with_context(|| format!("looking up user {login}"))?
-            .ok_or_else(|| anyhow!("user {login} not found"))?;
+fn open_authorized_keys_lock(dir: &OwnedFd) -> Result<File> {
+    let fd = openat(
+        dir,
+        "authorized_keys.lock",
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .context("opening authorized_keys lock")?;
+    let lock = File::from(fd);
+    lock.lock_exclusive().context("locking authorized_keys")?;
+    Ok(lock)
+}
 
-        let uid = entry.uid.as_raw();
-        let gid = entry.gid.as_raw();
+fn read_authorized_keys(dir: &OwnedFd) -> Result<Option<Vec<String>>> {
+    let fd = match openat(
+        dir,
+        "authorized_keys",
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(nix::errno::Errno::ENOENT) => return Ok(None),
+        Err(err) => return Err(err).context("opening authorized_keys"),
+    };
 
-        let ssh = entry.dir.join(".ssh");
+    let file = File::from(fd);
+    let metadata = file.metadata().context("checking authorized_keys file")?;
+    if !metadata.file_type().is_file() {
+        anyhow::bail!("authorized_keys is not a regular file");
+    }
 
-        let canonical_home = ssh
-            .parent()
-            .ok_or_else(|| anyhow!("home has no parent"))?
-            .canonicalize()?;
-        if !canonical_home.starts_with("/home") {
-            anyhow::bail!("refusing to touch {:?}", canonical_home);
+    BufReader::new(file)
+        .lines()
+        .collect::<std::io::Result<Vec<_>>>()
+        .map(Some)
+        .context("reading authorized_keys")
+}
+
+fn write_authorized_keys(dir: &OwnedFd, uid: u32, gid: u32, lines: &[String]) -> Result<()> {
+    let temp_name = format!(".authorized_keys.{}.tmp", uuid::Uuid::new_v4());
+    let fd = openat(
+        dir,
+        temp_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .context("creating temporary authorized_keys file")?;
+    let mut temp_file = File::from(fd);
+
+    let result = (|| -> Result<()> {
+        for line in lines {
+            writeln!(temp_file, "{line}")?;
         }
+        temp_file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .context("setting authorized_keys permissions")?;
+        fchown(
+            &temp_file,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+        )
+        .context("setting authorized_keys ownership")?;
+        temp_file.sync_all().context("syncing authorized_keys")?;
+        renameat(dir, temp_name.as_str(), dir, "authorized_keys")
+            .context("replacing authorized_keys")?;
+        Ok(())
+    })();
 
-        if !ssh.exists() {
-            fs::create_dir_all(&ssh)?;
+    if let Err(err) = result {
+        if let Err(unlink_err) = unlinkat(dir, temp_name.as_str(), UnlinkatFlags::NoRemoveDir) {
+            error!("failed to remove temporary authorized_keys file {temp_name}: {unlink_err}");
         }
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700))?;
-        nix::unistd::chown(&ssh, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+        return Err(err);
+    }
 
-        Ok((ssh, uid, gid))
-    })
-    .await??;
+    Ok(())
+}
 
-    Ok((ssh, uid, gid))
+fn add_key_in(dir: &OwnedFd, uid: u32, gid: u32, pubkey: &str, tag: &str) -> Result<()> {
+    let _lock = open_authorized_keys_lock(dir)?;
+    let mut lines = read_authorized_keys(dir)?.unwrap_or_default();
+    if lines.iter().any(|line| line.starts_with(pubkey)) {
+        return Ok(());
+    }
+
+    lines.push(format!("{pubkey} {tag}"));
+    write_authorized_keys(dir, uid, gid, &lines)
+}
+
+fn remove_key_in(dir: &OwnedFd, uid: u32, gid: u32, tag: &str) -> Result<()> {
+    let _lock = open_authorized_keys_lock(dir)?;
+    let Some(existing_lines) = read_authorized_keys(dir)? else {
+        return Ok(());
+    };
+
+    let mut found = false;
+    let lines = existing_lines
+        .into_iter()
+        .filter(|line| {
+            let remove = line
+                .split_whitespace()
+                .last()
+                .is_some_and(|last_part| last_part == tag);
+            found |= remove;
+            !remove
+        })
+        .collect::<Vec<_>>();
+    if found {
+        write_authorized_keys(dir, uid, gid, &lines)?;
+    }
+    Ok(())
 }
 
 pub async fn add_key(user: &str, pubkey: &str, tag: String) -> Result<()> {
-    // Validate SSH public key format
     if !pubkey.starts_with("ssh-rsa ") && !pubkey.starts_with("ssh-ed25519 ") {
         return Err(anyhow!("Invalid SSH public key format"));
     }
 
+    let user = user.to_owned();
     let pubkey = pubkey.to_owned();
-    let (ssh_folder, uid, gid) = ensure_ssh_dir(user).await?;
-    let mut auth_keys = ssh_folder.clone();
-    auth_keys.push("authorized_keys");
-    let mut lock_file = ssh_folder.clone();
-    lock_file.push("authorized_keys.lock");
-
     task::spawn_blocking(move || {
-        use std::{
-            fs::{File, OpenOptions},
-            io::{BufRead, BufReader, Write},
-        };
-
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_file)?;
-        lock.lock_exclusive()?; // blocks only worker thread
-
-        // collect current lines minus stale tag
-        let mut lines = Vec::<String>::new();
-        if let Ok(file) = File::open(&auth_keys) {
-            for l in BufReader::new(file).lines() {
-                let l = l?;
-                // Skip if this key already exists
-                if l.starts_with(&pubkey) {
-                    return Ok(());
-                }
-                lines.push(l);
-            }
-        }
-
-        lines.push(format!("{pubkey} {tag}"));
-
-        let mut tmp = NamedTempFile::new_in(ssh_folder)?;
-        for l in &lines {
-            writeln!(tmp, "{l}")?;
-        }
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        chown(tmp.path(), Some(uid.into()), Some(gid.into()))?;
-        tmp.persist(auth_keys)?;
-
-        Ok::<_, anyhow::Error>(())
+        let (dir, uid, gid) = resolve_ssh_dir(&user)?;
+        add_key_in(&dir, uid, gid, &pubkey, &tag)
     })
     .await?
 }
 
 pub async fn remove_key(user: &str, tag: &str) -> Result<()> {
     info!("Removing key for user {user} with tag {tag}");
-    let (ssh_folder, uid, gid) = ensure_ssh_dir(user).await?;
-    let mut auth_keys = ssh_folder.clone();
-    auth_keys.push("authorized_keys");
-    let mut lock_file = ssh_folder.clone();
-    lock_file.push("authorized_keys.lock");
+    let user = user.to_owned();
     let tag = tag.to_owned();
     task::spawn_blocking(move || {
-        use std::{
-            fs::{File, OpenOptions},
-            io::{BufRead, BufReader, Write},
-        };
-
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_file)?;
-        lock.lock_exclusive()?;
-
-        let file = match File::open(&auth_keys) {
-            Ok(f) => f,
-            Err(_) => return Ok(()), // nothing to do
-        };
-
-        let mut lines = Vec::<String>::new();
-        let mut found = false;
-        for l in BufReader::new(file).lines() {
-            let l = l?;
-            if l.split_whitespace()
-                .last()
-                .is_none_or(|last_part| last_part != tag)
-            {
-                lines.push(l);
-            } else {
-                found = true;
-            }
-        }
-
-        if !found {
-            return Ok(());
-        }
-
-        let mut tmp = NamedTempFile::new_in(ssh_folder)?;
-        for l in &lines {
-            writeln!(tmp, "{l}")?;
-        }
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        chown(tmp.path(), Some(uid.into()), Some(gid.into()))?;
-        tmp.persist(auth_keys)?;
-
-        Ok::<_, anyhow::Error>(())
+        let (dir, uid, gid) = resolve_ssh_dir(&user)?;
+        remove_key_in(&dir, uid, gid, &tag)
     })
     .await?
 }
@@ -494,6 +562,153 @@ async fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let json =
         serde_json::to_string(value).with_context(|| format!("serializing {}", path.display()))?;
     write_file_atomic(path, &json, 0o600).await
+}
+
+#[cfg(test)]
+mod ssh_dir_tests {
+    use super::*;
+    use nix::unistd::{getgid, getuid};
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    fn target_owner() -> (u32, u32) {
+        let uid = getuid().as_raw();
+        if uid == 0 {
+            (65534, 65534)
+        } else {
+            (uid, getgid().as_raw())
+        }
+    }
+
+    #[test]
+    fn refuses_symlinked_ssh_dir_without_changing_target() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::fs::metadata(target.path()).unwrap();
+        symlink(target.path(), home.path().join(".ssh")).unwrap();
+
+        let (uid, gid) = target_owner();
+        assert!(open_ssh_dir(home.path(), uid, gid).is_err());
+
+        let after = std::fs::metadata(target.path()).unwrap();
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+    }
+
+    #[test]
+    fn refuses_regular_file_as_ssh_dir() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".ssh"), "not a directory").unwrap();
+
+        let (uid, gid) = target_owner();
+        assert!(open_ssh_dir(home.path(), uid, gid).is_err());
+    }
+
+    #[test]
+    fn creates_missing_ssh_dir_and_restricts_existing_permissions() {
+        let home = tempfile::tempdir().unwrap();
+        let (uid, gid) = target_owner();
+
+        let dir = open_ssh_dir(home.path(), uid, gid).unwrap();
+        drop(dir);
+        assert!(home.path().join(".ssh").is_dir());
+        assert_eq!(
+            std::fs::metadata(home.path().join(".ssh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let existing_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(existing_home.path().join(".ssh")).unwrap();
+        std::fs::set_permissions(
+            existing_home.path().join(".ssh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let dir = open_ssh_dir(existing_home.path(), uid, gid).unwrap();
+        drop(dir);
+        assert_eq!(
+            std::fs::metadata(existing_home.path().join(".ssh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn add_and_remove_key_round_trip_without_leaving_temp_files() {
+        let home = tempfile::tempdir().unwrap();
+        let (uid, gid) = target_owner();
+        let dir = open_ssh_dir(home.path(), uid, gid).unwrap();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA";
+
+        add_key_in(&dir, uid, gid, key, "tunnel").unwrap();
+        let auth_keys = home.path().join(".ssh/authorized_keys");
+        assert_eq!(
+            std::fs::read_to_string(&auth_keys).unwrap(),
+            format!("{key} tunnel\n")
+        );
+        assert_eq!(
+            std::fs::metadata(&auth_keys).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        add_key_in(&dir, uid, gid, key, "tunnel").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&auth_keys).unwrap(),
+            format!("{key} tunnel\n")
+        );
+        remove_key_in(&dir, uid, gid, "tunnel").unwrap();
+        assert_eq!(std::fs::read_to_string(&auth_keys).unwrap(), "");
+        assert!(
+            std::fs::read_dir(home.path().join(".ssh"))
+                .unwrap()
+                .all(|entry| {
+                    let name = entry.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    !name.starts_with(".authorized_keys.") || !name.ends_with(".tmp")
+                })
+        );
+    }
+
+    #[test]
+    fn refuses_authorized_keys_symlink_without_changing_target() {
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("known");
+        std::fs::write(&outside_file, "outside contents\n").unwrap();
+        std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = std::fs::metadata(&outside_file).unwrap();
+        let (uid, gid) = target_owner();
+        let dir = open_ssh_dir(home.path(), uid, gid).unwrap();
+        symlink(&outside_file, home.path().join(".ssh/authorized_keys")).unwrap();
+
+        assert!(
+            add_key_in(
+                &dir,
+                uid,
+                gid,
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+                "tunnel"
+            )
+            .is_err()
+        );
+
+        let after = std::fs::metadata(&outside_file).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "outside contents\n"
+        );
+        assert_eq!(after.uid(), before.uid());
+        assert_eq!(after.gid(), before.gid());
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+    }
 }
 
 const EXTERNAL_BLOB_VOLUME: &str = "/mnt/crypt_UDA";
