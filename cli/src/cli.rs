@@ -367,6 +367,9 @@ Examples:
     #[command(after_long_help = "\
 Examples:
   sm tunnel ABC123
+
+The SSH server host key is verified against tunnel_host_key in the active profile.
+The key is pinned on first connect.
 ")]
     Tunnel {
         /// Device serial number to tunnel into
