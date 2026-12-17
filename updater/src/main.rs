@@ -3,13 +3,26 @@ use clap::Parser;
 use smith::magic::{MagicHandle, structure::ConfigPackage};
 use smith::shutdown::ShutdownHandler;
 use smith::updater::apt_install;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tokio::time;
 use tracing::{error, info, warn};
 
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
 struct Args;
+
+fn blob_path(blobs_dir: &Path, file: &str) -> anyhow::Result<PathBuf> {
+    let relative_path = Path::new(file);
+    if relative_path.as_os_str().is_empty()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        anyhow::bail!("unsafe blob path: {file}");
+    }
+
+    Ok(blobs_dir.join(relative_path))
+}
 
 async fn find_latest_smith_deb(packages_dir: &Path) -> anyhow::Result<(PathBuf, ConfigPackage)> {
     let mut entries = tokio::fs::read_dir(packages_dir)
@@ -123,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .find(|package| package.name == "smith" || package.name == "smith_amd64")
             .with_context(|| "No smith package found in release")?;
 
-        let package_file = blobs.join(&smith_package.file);
+        let package_file = blob_path(&blobs, &smith_package.file)?;
         info!(
             "Found smith package: version={} file={}",
             smith_package.version,
