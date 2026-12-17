@@ -1,6 +1,8 @@
 use crate::State;
+use crate::device::route::DEVICES_TAG;
 use crate::handlers::AuthedDevice;
-use crate::watchdog::{NewIncident, save_incident};
+use crate::watchdog::{Incident, NewIncident, list_incidents, save_incident};
+use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use tracing::{error, info};
@@ -43,4 +45,34 @@ pub async fn post_incident(
             StatusCode::INTERNAL_SERVER_ERROR
         }
     }
+}
+
+/// What plex's watchdog saw before each automatic reboot of the device, newest
+/// first. At most 50.
+#[utoipa::path(
+    get,
+    path = "/devices/{device_id}/watchdog-incidents",
+    params(
+        ("device_id" = i32, Path),
+    ),
+    responses(
+        (status = 200, description = "The device's watchdog incidents", body = Vec<Incident>),
+        (status = 500, description = "Failed to retrieve watchdog incidents"),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = DEVICES_TAG
+)]
+pub async fn get_incidents_for_device(
+    Path(device_id): Path<i32>,
+    Extension(state): Extension<State>,
+) -> Result<Json<Vec<Incident>>, StatusCode> {
+    list_incidents(&state.pg_pool, device_id)
+        .await
+        .map(Json)
+        .map_err(|err| {
+            error!(device_id, "Failed to get watchdog incidents: {err:?}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
 }
