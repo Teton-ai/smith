@@ -40,9 +40,16 @@ const formatClock = (date: string) =>
 
 /**
  * Counts every device currently targeting the release, so canaries show as
- * updated and a device moved to another release since drops out.
+ * updated and a device moved to another release since drops out. A yanked
+ * release gets no Finish now: the API would still open its remaining groups.
  */
-const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
+const StaggeredRolloutProgress = ({
+	releaseId,
+	yanked,
+}: {
+	releaseId: number;
+	yanked: boolean;
+}) => {
 	const queryClient = useQueryClient();
 	const [confirmOpen, setConfirmOpen] = useState(false);
 	const [finishError, setFinishError] = useState<string | null>(null);
@@ -117,7 +124,7 @@ const StaggeredRolloutProgress = ({ releaseId }: { releaseId: number }) => {
 					</p>
 				)}
 			</div>
-			{waiting && (
+			{waiting && !yanked && (
 				<div className="mt-4">
 					<Button
 						variant="secondary"
@@ -493,7 +500,7 @@ const DeploymentStatusPage = () => {
 																? "All selected devices have been successfully updated!"
 																: "All canary devices have been successfully updated!"}
 													</p>
-													{release.release_candidate ? (
+													{release.yanked ? null : release.release_candidate ? (
 														<div className="mt-4 p-3 bg-orange-50 border border-orange-200 rounded-lg space-y-3">
 															<p className="text-sm text-orange-800">
 																<strong>Release Candidate:</strong> Promote this
@@ -585,7 +592,9 @@ const DeploymentStatusPage = () => {
 													<p>
 														{release.release_candidate
 															? "Deploying to the selected devices."
-															: "Deploying to ~10 recently active devices. Please confirm full rollout once all canary devices have successfully updated."}
+															: release.yanked
+																? "Deploying to ~10 recently active devices."
+																: "Deploying to ~10 recently active devices. Please confirm full rollout once all canary devices have successfully updated."}
 													</p>
 													<div className="mt-3 flex items-center space-x-2">
 														<Loader2 className="w-4 h-4 animate-spin" />
@@ -634,7 +643,10 @@ const DeploymentStatusPage = () => {
 									</div>
 								)}
 							{deployment.status === "Done" && (
-								<StaggeredRolloutProgress releaseId={releaseId} />
+								<StaggeredRolloutProgress
+									releaseId={releaseId}
+									yanked={release.yanked}
+								/>
 							)}
 						</div>
 
@@ -643,7 +655,7 @@ const DeploymentStatusPage = () => {
 								<p className="text-sm text-yellow-800">
 									<strong>Note:</strong> This page will automatically refresh
 									every 5 seconds to show the latest status.{" "}
-									{isCanaryComplete()
+									{isCanaryComplete() && !release.yanked
 										? release.release_candidate
 											? "All selected devices are running this release candidate."
 											: "Please confirm full rollout to proceed."
