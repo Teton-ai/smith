@@ -136,6 +136,23 @@ pub async fn save_probes(
         .collect();
 
     let mut tx = conn.begin().await?;
+    // A probe covers all of a peer's addresses on the LAN, so addresses it no
+    // longer has (DHCP moved it) go rather than keep an old result.
+    sqlx::query!(
+        r#"DELETE FROM lan_probe p
+           USING device peer
+           WHERE p.device_id = $1 AND p.peer_id = peer.id
+             AND peer.serial_number = ANY($2::text[])
+             AND NOT EXISTS (
+                 SELECT 1 FROM UNNEST($2::text[], $3::inet[]) AS r(serial_number, address)
+                 WHERE r.serial_number = peer.serial_number AND r.address = p.address
+             )"#,
+        device_id,
+        &serial_numbers as &[&str],
+        &addresses,
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query!(
         r#"INSERT INTO lan_probe
                (device_id, peer_id, address, reachable, outcome, rtt_ms, gateway_mac, network)
@@ -516,7 +533,7 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "needs the compose Postgres; run with --test-threads=1"]
-    async fn probe_results_keep_their_lan_and_replace_earlier_ones(
+    async fn probe_results_keep_their_lan_and_replace_earlier_ones_and_old_addresses(
         pool: PgPool,
     ) -> anyhow::Result<()> {
         let ids = on_lan(
@@ -526,9 +543,9 @@ mod tests {
             &[("a1", "0 s"), ("a2", "0 s")],
         )
         .await?;
-        let result = |outcome, rtt_ms| LanProbe {
+        let result = |host, outcome, rtt_ms| LanProbe {
             serial_number: "a2".to_owned(),
-            address: IpAddr::from([10, 0, 0, 11]),
+            address: IpAddr::from([10, 0, 0, host]),
             outcome,
             rtt_ms,
         };
@@ -536,13 +553,17 @@ mod tests {
         save_probes(
             &mut conn,
             ids[0],
-            &[result(LanProbeOutcome::Refused, Some(3))],
+            &[
+                result(11, LanProbeOutcome::Refused, Some(3)),
+                result(99, LanProbeOutcome::Connected, Some(2)),
+            ],
         )
         .await?;
+        // a2 no longer has .99, so its old result goes.
         save_probes(
             &mut conn,
             ids[0],
-            &[result(LanProbeOutcome::TimedOut, None)],
+            &[result(11, LanProbeOutcome::TimedOut, None)],
         )
         .await?;
 
