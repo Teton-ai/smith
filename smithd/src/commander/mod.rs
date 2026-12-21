@@ -253,16 +253,17 @@ enum CommanderMessage {
 /// Puts back command results whose post failed. An entry already under the
 /// same id is newer (a re-sent command still running) and wins.
 ///
-/// Only command results (positive ids) are kept: nothing else produces them
-/// again. Reports (negative ids) are dropped; the api has often stored them
-/// already, and resending them on each failed post multiplied the load.
+/// Only command results (positive ids) and LAN probe reports are kept: nothing
+/// else produces them again. Other reports (negative ids) are dropped; the api
+/// has often stored them already, and resending them on each failed post
+/// multiplied the load.
 fn requeue_results(
     results: &mut HashMap<i32, SafeCommandState>,
     actions: Vec<SafeCommandResponse>,
 ) {
     let mut dropped = Vec::new();
     for action in actions {
-        if action.id <= 0 {
+        if action.id <= 0 && !matches!(action.command, SafeCommandRx::ProbeLan { .. }) {
             dropped.push(action.id);
             continue;
         }
@@ -488,6 +489,20 @@ mod tests {
         let mut results = HashMap::from([(-6, SafeCommandState::completed(pong(-6, 0)))]);
         requeue_results(&mut results, vec![pong(-1, 0), pong(-6, 1), pong(7, 0)]);
         assert_eq!(responses(&results), [(-6, 0), (7, 0)]);
+    }
+
+    #[test]
+    fn a_lan_probe_report_whose_post_failed_is_sent_again() {
+        let mut results = HashMap::new();
+        let probe = SafeCommandResponse {
+            id: -8,
+            command: SafeCommandRx::ProbeLan {
+                results: Vec::new(),
+            },
+            status: 0,
+        };
+        requeue_results(&mut results, vec![probe]);
+        assert_eq!(responses(&results), [(-8, 0)]);
     }
 
     #[test]
