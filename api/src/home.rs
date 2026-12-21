@@ -644,9 +644,9 @@ async fn save_response(
                     .await?;
             }
         }
-        SafeCommandRx::ProbeLan { ref results } => {
+        SafeCommandRx::ProbeLan { run, ref results } => {
             // Diagnostics only: a bad report must not drop the rest of the poll.
-            if let Err(err) = crate::lan::save_probes(&mut tx, device_id, results).await {
+            if let Err(err) = crate::lan::save_probes(&mut tx, device_id, run, results).await {
                 error!(device_id, "Failed to store LAN probes: {err:?}");
             }
             // Routine and LAN-wide, so kept out of the device's command history.

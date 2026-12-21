@@ -113,6 +113,7 @@ pub async fn record_interface_addresses(
 pub async fn save_probes(
     conn: &mut PgConnection,
     device_id: i32,
+    run: Uuid,
     results: &[LanProbe],
 ) -> Result<()> {
     if results.is_empty() {
@@ -136,13 +137,33 @@ pub async fn save_probes(
         .collect();
 
     let mut tx = conn.begin().await?;
+    // Runs can overlap and finish out of order; only the latest one counts.
+    let current = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM lan_probe_assignment WHERE device_id = $1 AND run = $2
+           ) AS "current!""#,
+        device_id,
+        run
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !current {
+        info!(device_id, %run, "Ignored LAN probe results from a superseded run");
+        tx.rollback().await?;
+        return Ok(());
+    }
     // A probe covers all of a peer's addresses on the LAN, so addresses it no
-    // longer has (DHCP moved it) go rather than keep an old result.
+    // longer has there (DHCP moved it) go rather than keep an old result.
+    // Other LANs the two share aren't covered, so their results stay.
     sqlx::query!(
         r#"DELETE FROM lan_probe p
            USING device peer
            WHERE p.device_id = $1 AND p.peer_id = peer.id
              AND peer.serial_number = ANY($2::text[])
+             AND EXISTS (
+                 SELECT 1 FROM UNNEST($2::text[], $3::inet[]) AS r(serial_number, address)
+                 WHERE r.serial_number = peer.serial_number AND p.network >>= r.address
+             )
              AND NOT EXISTS (
                  SELECT 1 FROM UNNEST($2::text[], $3::inet[]) AS r(serial_number, address)
                  WHERE r.serial_number = peer.serial_number AND r.address = p.address
@@ -533,7 +554,7 @@ mod tests {
 
     #[sqlx::test]
     #[ignore = "needs the compose Postgres; run with --test-threads=1"]
-    async fn probe_results_keep_their_lan_and_replace_earlier_ones_and_old_addresses(
+    async fn probe_results_replace_earlier_ones_on_their_lan_from_the_latest_run(
         pool: PgPool,
     ) -> anyhow::Result<()> {
         let ids = on_lan(
@@ -543,9 +564,28 @@ mod tests {
             &[("a1", "0 s"), ("a2", "0 s")],
         )
         .await?;
-        let result = |host, outcome, rtt_ms| LanProbe {
+        // Both are also on LAN B, at 10.1.0.10 and 10.1.0.11.
+        for (n, id) in ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO device_interface_address (device_id, interface, address, gateway_ip, gateway_mac)
+                 VALUES ($1, 'wlan0', $2::inet, '10.1.0.1', 'bb:bb:bb:bb:bb:01')",
+            )
+            .bind(id)
+            .bind(format!("10.1.0.{}/24", n + 10))
+            .execute(&pool)
+            .await?;
+        }
+        let run = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO lan_probe_assignment (device_id, run, peers) VALUES ($1, $2, '[]')",
+        )
+        .bind(ids[0])
+        .bind(run)
+        .execute(&pool)
+        .await?;
+        let result = |address: [u8; 4], outcome, rtt_ms| LanProbe {
             serial_number: "a2".to_owned(),
-            address: IpAddr::from([10, 0, 0, host]),
+            address: IpAddr::from(address),
             outcome,
             rtt_ms,
         };
@@ -553,44 +593,53 @@ mod tests {
         save_probes(
             &mut conn,
             ids[0],
+            run,
             &[
-                result(11, LanProbeOutcome::Refused, Some(3)),
-                result(99, LanProbeOutcome::Connected, Some(2)),
+                result([10, 0, 0, 11], LanProbeOutcome::Refused, Some(3)),
+                result([10, 0, 0, 99], LanProbeOutcome::Connected, Some(2)),
+                result([10, 1, 0, 11], LanProbeOutcome::Connected, Some(4)),
             ],
         )
         .await?;
-        // a2 no longer has .99, so its old result goes.
+        // On LAN A only: a2 no longer has .99 there, and LAN B isn't covered.
         save_probes(
             &mut conn,
             ids[0],
-            &[result(11, LanProbeOutcome::TimedOut, None)],
+            run,
+            &[result([10, 0, 0, 11], LanProbeOutcome::TimedOut, None)],
+        )
+        .await?;
+        // A superseded run finishing late changes nothing.
+        save_probes(
+            &mut conn,
+            ids[0],
+            Uuid::new_v4(),
+            &[result([10, 0, 0, 11], LanProbeOutcome::Connected, Some(1))],
         )
         .await?;
 
-        type Row = (
-            i32,
-            Option<bool>,
-            String,
-            Option<i32>,
-            Option<String>,
-            Option<String>,
-        );
-        let rows: Vec<Row> =
-            sqlx::query_as(
-                "SELECT peer_id, reachable, outcome, rtt_ms, gateway_mac::text, network::text FROM lan_probe",
-            )
-            .fetch_all(&pool)
-            .await?;
+        type Row = (String, Option<bool>, String, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT host(address), reachable, outcome, gateway_mac::text FROM lan_probe ORDER BY address",
+        )
+        .fetch_all(&pool)
+        .await?;
         assert_eq!(
             rows,
-            [(
-                ids[1],
-                Some(false),
-                "TimedOut".to_owned(),
-                None,
-                Some("aa:aa:aa:aa:aa:01".to_owned()),
-                Some("10.0.0.0/24".to_owned())
-            )]
+            [
+                (
+                    "10.0.0.11".to_owned(),
+                    Some(false),
+                    "TimedOut".to_owned(),
+                    Some("aa:aa:aa:aa:aa:01".to_owned())
+                ),
+                (
+                    "10.1.0.11".to_owned(),
+                    Some(true),
+                    "Connected".to_owned(),
+                    Some("bb:bb:bb:bb:bb:01".to_owned())
+                ),
+            ]
         );
         Ok(())
     }

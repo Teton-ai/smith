@@ -497,6 +497,7 @@ mod tests {
         let probe = SafeCommandResponse {
             id: -8,
             command: SafeCommandRx::ProbeLan {
+                run: uuid::Uuid::nil(),
                 results: Vec::new(),
             },
             status: 0,

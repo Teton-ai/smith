@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM lan_probe p\n           USING device peer\n           WHERE p.device_id = $1 AND p.peer_id = peer.id\n             AND peer.serial_number = ANY($2::text[])\n             AND EXISTS (\n                 SELECT 1 FROM UNNEST($2::text[], $3::inet[]) AS r(serial_number, address)\n                 WHERE r.serial_number = peer.serial_number AND p.network >>= r.address\n             )\n             AND NOT EXISTS (\n                 SELECT 1 FROM UNNEST($2::text[], $3::inet[]) AS r(serial_number, address)\n                 WHERE r.serial_number = peer.serial_number AND r.address = p.address\n             )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "TextArray",
+        "InetArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf03f2542b51c9a28c45562cad2cf58ae45bce10101747054ca4c61898642fbd"
+}

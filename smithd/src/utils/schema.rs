@@ -296,6 +296,8 @@ pub enum SafeCommandRx {
         report: Box<SettingsReport>,
     },
     ProbeLan {
+        /// Lets the api ignore a report that finishes after a newer run's.
+        run: uuid::Uuid,
         results: Vec<LanProbe>,
     },
     /// Fallback for any report this build doesn't recognize; ignored by the api.

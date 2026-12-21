@@ -2019,7 +2019,10 @@ pub(crate) async fn probe_lan(id: i32, assignment: LanProbeAssignment) -> SafeCo
     let results = futures::future::join_all(probes).await;
     SafeCommandResponse {
         id,
-        command: SafeCommandRx::ProbeLan { results },
+        command: SafeCommandRx::ProbeLan {
+            run: assignment.run,
+            results,
+        },
         status: 0,
     }
 }
