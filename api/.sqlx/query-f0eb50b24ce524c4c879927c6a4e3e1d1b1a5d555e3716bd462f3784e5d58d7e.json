@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT distribution_id, draft, yanked, release_candidate, version FROM release WHERE id = $1",
+  "query": "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1 FOR SHARE",
   "describe": {
     "columns": [
       {
@@ -22,11 +22,6 @@
         "ordinal": 3,
         "name": "release_candidate",
         "type_info": "Bool"
-      },
-      {
-        "ordinal": 4,
-        "name": "version",
-        "type_info": "Text"
       }
     ],
     "parameters": {
@@ -38,9 +33,8 @@
       false,
       false,
       false,
-      false,
       false
     ]
   },
-  "hash": "7c2f893e4b2da8ce720043b7801f5b891db62c3042bfd00f8bc0aaf2962c1911"
+  "hash": "f0eb50b24ce524c4c879927c6a4e3e1d1b1a5d555e3716bd462f3784e5d58d7e"
 }

@@ -282,8 +282,9 @@ pub async fn new_deployment(
 ) -> Result<Deployment, ApiError> {
     let mut tx = pg_pool.begin().await?;
     lock_distribution_rollouts(&mut tx, release_id).await?;
+    // The share lock holds off a concurrent yank until the deployment commits.
     let release = sqlx::query!(
-        "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1",
+        "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1 FOR SHARE",
         release_id
     )
     .fetch_one(&mut *tx)
@@ -532,8 +533,9 @@ pub async fn confirm_full_rollout(
         }
     }
 
+    // The share lock holds off a concurrent yank until the fleet is retargeted.
     let release = sqlx::query!(
-        "SELECT distribution_id, release_candidate, yanked FROM release WHERE id = $1",
+        "SELECT distribution_id, release_candidate, yanked FROM release WHERE id = $1 FOR SHARE",
         release_id
     )
     .fetch_one(&mut *tx)
@@ -741,8 +743,9 @@ pub async fn rollback_release(
         ));
     }
 
+    // The share lock holds off a concurrent yank of the target until we commit.
     let target = sqlx::query!(
-        "SELECT distribution_id, draft, yanked, release_candidate, version FROM release WHERE id = $1",
+        "SELECT distribution_id, draft, yanked, release_candidate, version FROM release WHERE id = $1 FOR SHARE",
         target_release_id
     )
     .fetch_optional(&mut *tx)
@@ -880,6 +883,19 @@ pub async fn finish_now(
 ) -> Result<FinishNowResult, ApiError> {
     let mut tx = pg_pool.begin().await?;
     lock_distribution_rollouts(&mut tx, release_id).await?;
+    // Opening the buckets of a yanked release would roll it out further. The
+    // share lock holds off a concurrent yank until the buckets are opened.
+    let yanked = sqlx::query_scalar!(
+        "SELECT yanked FROM release WHERE id = $1 FOR SHARE",
+        release_id
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if yanked {
+        return Err(ApiError::bad_request(
+            "Cannot finish the rollout of a yanked release",
+        ));
+    }
     let devices_released = release_waiting_devices(release_id, &mut *tx).await?;
     tx.commit().await?;
 
@@ -1364,6 +1380,30 @@ pub(crate) mod tests {
 
         assert_eq!(retarget.device_count, BULK_STAGGER_THRESHOLD);
         assert_eq!(retarget.window_minutes, None);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs disposable Postgres; run with --test-threads=1"]
+    async fn finish_now_rejects_a_yanked_release(pool: PgPool) -> anyhow::Result<()> {
+        let state = crate::State::test_state(pool.clone())?;
+        let [current, target] = insert_releases(&pool).await?;
+        let ids = insert_devices(&pool, 20, Some(current)).await?;
+        let mut tx = pool.begin().await?;
+        stagger_retarget(&mut tx, target, &ids).await?;
+        tx.commit().await?;
+        let waiting = rollout_progress(target, &pool).await?.scheduled;
+        assert!(waiting > 0);
+
+        sqlx::query("UPDATE release SET yanked = true WHERE id = $1")
+            .bind(target)
+            .execute(&pool)
+            .await?;
+        assert!(matches!(
+            finish_now(target, &pool, state.config, None).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        assert_eq!(rollout_progress(target, &pool).await?.scheduled, waiting);
         Ok(())
     }
 
