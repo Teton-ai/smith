@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT release_id, target_release_id, target_release_id_set_at,\n            target_release_eligible_at, download_slot_release_id, download_slot_at,\n            ip_address_id, settings_version, approved, archived,\n            (token IS NOT NULL) AS \"has_token!\", NOW() AS \"now!\"\n        FROM device WHERE id = $1",
+  "query": "SELECT d.release_id, d.target_release_id, d.target_release_id_set_at,\n            d.target_release_eligible_at, d.download_slot_release_id, d.download_slot_at,\n            d.ip_address_id, d.settings_version, d.approved, d.archived,\n            (d.token IS NOT NULL) AS \"has_token!\", NOW() AS \"now!\",\n            -- Handed out on every poll in the window, so a device polling every\n            -- 20 s gets it once its peers have theirs too; smithd runs it once.\n            CASE WHEN a.assigned_at > NOW() - INTERVAL '1 minute'\n                THEN jsonb_build_object('run', a.run, 'peers', a.peers)\n            END AS \"lan_probe: SqlxJson<LanProbeAssignment>\"\n        FROM device d\n        LEFT JOIN lan_probe_assignment a ON a.device_id = d.id\n        WHERE d.id = $1",
   "describe": {
     "columns": [
       {
@@ -62,6 +62,11 @@
         "ordinal": 11,
         "name": "now!",
         "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 12,
+        "name": "lan_probe: SqlxJson<LanProbeAssignment>",
+        "type_info": "Jsonb"
       }
     ],
     "parameters": {
@@ -81,8 +86,9 @@
       false,
       false,
       null,
+      null,
       null
     ]
   },
-  "hash": "6cf207cade9335cdc2f680bf817124091dd6537e1af7009b998e7a27d0a47d74"
+  "hash": "3425cd73bed3de84c326e0158b55f3bfce4378d774e2e567a9a404dd9331eb5c"
 }

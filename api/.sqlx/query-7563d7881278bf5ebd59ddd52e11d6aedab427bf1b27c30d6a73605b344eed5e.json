@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH lan AS (\n            SELECT DISTINCT gateway_mac, network(address) AS network\n            FROM device_interface_address\n            WHERE device_id = ANY($1) AND gateway_mac IS NOT NULL\n        ), member AS (\n            SELECT dia.device_id, d.serial_number, lan.gateway_mac, lan.network, dia.address\n            FROM lan\n            JOIN device_interface_address dia\n              ON dia.gateway_mac = lan.gateway_mac AND network(dia.address) = lan.network\n            JOIN device d ON d.id = dia.device_id\n            WHERE NOT d.archived AND d.last_ping > NOW() - INTERVAL '3 minutes'\n        ), lan_device AS (\n            SELECT DISTINCT device_id, serial_number, gateway_mac, network FROM member\n        ), pick AS (\n            SELECT me.device_id AS a, peer.device_id AS b, me.gateway_mac, me.network\n            FROM lan_device me\n            CROSS JOIN LATERAL (\n                SELECT p.device_id FROM lan_device p\n                WHERE p.gateway_mac = me.gateway_mac AND p.network = me.network\n                  AND p.device_id <> me.device_id\n                ORDER BY random()\n                LIMIT $2\n            ) peer\n            WHERE me.device_id = ANY($1)\n        ), edge AS (\n            SELECT a AS prober, b AS target, gateway_mac, network FROM pick\n            UNION\n            SELECT b, a, gateway_mac, network FROM pick\n        )\n        SELECT edge.prober AS \"prober!\", m.serial_number AS \"serial_number!\",\n               array_agg(m.address) AS \"addresses!\"\n        FROM edge\n        JOIN member m\n          ON m.device_id = edge.target\n         AND m.gateway_mac = edge.gateway_mac\n         AND m.network = edge.network\n        GROUP BY edge.prober, m.serial_number\n        ORDER BY 1, 2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "prober!",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "serial_number!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "addresses!",
+        "type_info": "InetArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4Array",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "7563d7881278bf5ebd59ddd52e11d6aedab427bf1b27c30d6a73605b344eed5e"
+}

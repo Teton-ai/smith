@@ -5,10 +5,10 @@ use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use models::lan::{Lan, LanDevice, LanListResponse, LanSummary, LanSummaryListResponse};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sqlx::types::ipnetwork::IpNetwork;
 use tracing::error;
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 
 const LAN_TAG: &str = "lan";
 
@@ -225,13 +225,7 @@ pub async fn get_lan(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    // Validated here so a bad value is a 400 rather than a failed `::cidr`/`::macaddr` cast.
-    // `cidr` also rejects host bits, so the address must be the network's own.
-    let is_network = query
-        .network
-        .parse::<IpNetwork>()
-        .is_ok_and(|net| net.network() == net.ip());
-    if !super::is_mac(&query.gateway_mac) || !is_network {
+    if !is_lan(&query.gateway_mac, &query.network) {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -294,4 +288,79 @@ pub async fn get_lan(
     }
 
     lan.map(Json).ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Validated before use so a bad value is a 400 rather than a failed
+/// `::cidr`/`::macaddr` cast. `cidr` also rejects host bits, so the address must
+/// be the network's own.
+fn is_lan(gateway_mac: &str, network: &str) -> bool {
+    let is_network = network
+        .parse::<IpNetwork>()
+        .is_ok_and(|net| net.network() == net.ip());
+    super::is_mac(gateway_mac) && is_network
+}
+
+#[derive(Deserialize, Debug, Default, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LanProbeRequest {
+    /// With `network`, probes only that LAN; without both, every LAN.
+    pub gateway_mac: Option<String>,
+    pub network: Option<String>,
+}
+
+#[derive(Serialize, Debug, ToSchema)]
+pub struct LanProbeQueued {
+    /// Online devices queued for a probe.
+    pub device_count: u64,
+}
+
+#[utoipa::path(
+    post,
+    path = "/lans/probe",
+    description = "Checks whether devices can reach each other on their LAN, for one LAN or every \
+                   LAN. Devices are also checked on their own when they join a LAN. Within about \
+                   30 seconds each online device is given up to 3 other online devices on its LAN \
+                   to probe, and they probe it back: both open a short-lived listener on TCP port \
+                   40474 and try to connect to each other. A connection means the peer is \
+                   reachable, a timeout or unreachable host that client isolation or a firewall \
+                   is in the way. Results replace earlier ones per pair as devices report, and \
+                   stay out of the devices' command history.",
+    request_body = LanProbeRequest,
+    responses(
+        (status = 202, description = "Probes queued", body = LanProbeQueued),
+        (status = 400, description = "Invalid gateway MAC or network, or only one of them"),
+        (status = 403, description = "Forbidden"),
+        (status = 500, description = "Failed to queue the probes", body = String),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = LAN_TAG
+)]
+pub async fn probe_lans(
+    Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
+    Json(request): Json<LanProbeRequest>,
+) -> Result<(StatusCode, Json<LanProbeQueued>), StatusCode> {
+    if !authorization::check(current_user, "commands", "basic") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match (&request.gateway_mac, &request.network) {
+        (None, None) => {}
+        (Some(gateway_mac), Some(network)) if is_lan(gateway_mac, network) => {}
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+
+    let device_count = super::queue_probes(
+        &state.pg_pool,
+        request.gateway_mac.as_deref(),
+        request.network.as_deref(),
+    )
+    .await
+    .map_err(|err| {
+        error!("Failed to queue LAN probes: {err:?}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    Ok((StatusCode::ACCEPTED, Json(LanProbeQueued { device_count })))
 }

@@ -1,15 +1,18 @@
 use crate::utils::files::{load_last_applied_networks, save_last_applied_networks};
 use crate::utils::schema::{
-    ConditionReason, ConditionState, IntentNetwork, InterfaceType, NMProfile, Network,
-    NetworkCondition, NetworkDetails, NetworkInfo, SafeCommandResponse, SafeCommandRx, SpeedSample,
-    WifiNetwork,
+    ConditionReason, ConditionState, IntentNetwork, InterfaceType, LanProbe, LanProbeAssignment,
+    LanProbeOutcome, NMProfile, Network, NetworkCondition, NetworkDetails, NetworkInfo,
+    SafeCommandResponse, SafeCommandRx, SpeedSample, WifiNetwork,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use tokio::{
+    net::{TcpListener, TcpStream},
     process::Command,
     time::{sleep, timeout},
 };
@@ -1982,9 +1985,139 @@ pub(crate) async fn execute_apply_networks(
     }
 }
 
+/// Fixed, so a firewall rule can allow it once LAN sharing serves files on it.
+const LAN_PROBE_PORT: u16 = 40474;
+const LAN_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// The api hands a run out for a minute, so devices on a LAN start up to a
+// minute apart: probing waits for peers to start listening, retries while they
+// haven't, and listening outlasts the last prober.
+const LAN_PROBE_START: Duration = Duration::from_secs(30);
+const LAN_PROBE_UNTIL: Duration = Duration::from_secs(120);
+const LAN_PROBE_RETRY: Duration = Duration::from_secs(10);
+const LAN_PROBE_LISTEN: Duration = Duration::from_secs(240);
+
+/// Whether this device and its peers can open TCP connections to each other on
+/// their LAN, which client isolation or a firewall can prevent.
+pub(crate) async fn probe_lan(id: i32, assignment: LanProbeAssignment) -> SafeCommandResponse {
+    let started = Instant::now();
+    tokio::spawn(listen_for_probes(LAN_PROBE_PORT, LAN_PROBE_LISTEN));
+    sleep(LAN_PROBE_START).await;
+
+    let deadline = started + LAN_PROBE_UNTIL;
+    let probes = assignment.peers.iter().flat_map(|peer| {
+        peer.addresses.iter().map(move |&address| async move {
+            let target = SocketAddr::new(address, LAN_PROBE_PORT);
+            let (outcome, rtt_ms) = probe_until(target, deadline).await;
+            LanProbe {
+                serial_number: peer.serial_number.clone(),
+                address,
+                outcome,
+                rtt_ms,
+            }
+        })
+    });
+    let results = futures::future::join_all(probes).await;
+    SafeCommandResponse {
+        id,
+        command: SafeCommandRx::ProbeLan { results },
+        status: 0,
+    }
+}
+
+/// Accepts and drops connections so peers' probes complete, then closes.
+async fn listen_for_probes(port: u16, open_for: Duration) {
+    // Dual-stack where IPv6 is available, so peers' IPv4 and IPv6 addresses both work.
+    let bound = match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == ErrorKind::AddrInUse => Err(err),
+        Err(_) => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await,
+    };
+    let listener = match bound {
+        Ok(listener) => listener,
+        // An earlier run's listener is still open and answers for this one.
+        Err(err) if err.kind() == ErrorKind::AddrInUse => {
+            tracing::info!(port, "LAN probe listener already open");
+            return;
+        }
+        Err(err) => {
+            tracing::error!(port, "Failed to open the LAN probe listener: {err}");
+            return;
+        }
+    };
+    let accept = async {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => drop(stream),
+                Err(err) => {
+                    tracing::warn!("LAN probe listener failed to accept: {err}");
+                    sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    };
+    tokio::select! {
+        _ = sleep(open_for) => {}
+        _ = accept => {}
+    }
+}
+
+/// Retries while the peer isn't listening yet: it starts on its own next poll.
+async fn probe_until(target: SocketAddr, deadline: Instant) -> (LanProbeOutcome, Option<u32>) {
+    loop {
+        let (outcome, rtt_ms) = probe(target, LAN_PROBE_CONNECT_TIMEOUT).await;
+        let inconclusive = matches!(outcome, LanProbeOutcome::Refused | LanProbeOutcome::Failed);
+        if !inconclusive || Instant::now() + LAN_PROBE_RETRY >= deadline {
+            return (outcome, rtt_ms);
+        }
+        sleep(LAN_PROBE_RETRY).await;
+    }
+}
+
+async fn probe(target: SocketAddr, limit: Duration) -> (LanProbeOutcome, Option<u32>) {
+    let started = Instant::now();
+    let outcome = match timeout(limit, TcpStream::connect(target)).await {
+        Err(_) => LanProbeOutcome::TimedOut,
+        Ok(Ok(_)) => LanProbeOutcome::Connected,
+        Ok(Err(err)) => match err.kind() {
+            ErrorKind::ConnectionRefused => LanProbeOutcome::Refused,
+            ErrorKind::TimedOut => LanProbeOutcome::TimedOut,
+            ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                LanProbeOutcome::Unreachable
+            }
+            _ => {
+                tracing::warn!(%target, "LAN probe failed: {err}");
+                LanProbeOutcome::Failed
+            }
+        },
+    };
+    let answered = matches!(
+        outcome,
+        LanProbeOutcome::Connected | LanProbeOutcome::Refused
+    );
+    let rtt_ms = answered.then(|| u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    (outcome, rtt_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_open_port_connects_and_a_closed_one_refuses() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let open = listener.local_addr()?;
+        let (outcome, rtt_ms) = probe(open, LAN_PROBE_CONNECT_TIMEOUT).await;
+        assert_eq!(outcome, LanProbeOutcome::Connected);
+        assert!(rtt_ms.is_some());
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await?
+            .local_addr()?;
+        let (outcome, rtt_ms) = probe(closed, LAN_PROBE_CONNECT_TIMEOUT).await;
+        assert_eq!(outcome, LanProbeOutcome::Refused);
+        assert!(rtt_ms.is_some());
+        Ok(())
+    }
 
     #[test]
     fn active_detection_profile_with_device_is_active() {

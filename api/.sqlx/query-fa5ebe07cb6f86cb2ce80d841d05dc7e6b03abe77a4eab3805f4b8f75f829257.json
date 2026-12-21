@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM lan_probe_pending\n         WHERE device_id IN (SELECT device_id FROM lan_probe_pending FOR UPDATE SKIP LOCKED)\n         RETURNING device_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fa5ebe07cb6f86cb2ce80d841d05dc7e6b03abe77a4eab3805f4b8f75f829257"
+}

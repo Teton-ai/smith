@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lan_probe_pending (device_id)\n           SELECT DISTINCT dia.device_id\n           FROM device_interface_address dia\n           JOIN device d ON d.id = dia.device_id\n           WHERE dia.gateway_mac IS NOT NULL\n             AND NOT d.archived\n             AND d.last_ping > NOW() - INTERVAL '3 minutes'\n             AND ($1::text IS NULL OR (dia.gateway_mac = $1::text::macaddr\n                                       AND network(dia.address) = $2::text::cidr))\n           ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d2904c51a1c638faa235ef43fe2ab4f579017854e6d58eed1720c159d01a608d"
+}

@@ -379,6 +379,7 @@ async fn start_main_server(
     // Every pre-existing network has zero ledger references until App API
     // seeds it, so this only runs once seeding is confirmed (network::gc).
     network::gc::spawn_sweeper(state.pg_pool.clone(), config.network_gc_interval_seconds);
+    lan::spawn_probe_assigner(state.pg_pool.clone());
 
     let recorder_handle = metric::setup_metrics_recorder();
     metric::spawn_upload_permits_reporter(
@@ -464,6 +465,7 @@ async fn start_main_server(
         .routes(routes!(lan::route::get_lans_for_device))
         .routes(routes!(lan::route::get_lans))
         .routes(routes!(lan::route::get_lan))
+        .routes(routes!(lan::route::probe_lans))
         .routes(routes!(
             ip_address::route::get_ip_address_info,
             ip_address::route::update_ip_address

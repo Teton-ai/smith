@@ -3,7 +3,7 @@ use crate::slack::send_slack_notification;
 use models::release::Release;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
-use smith::utils::schema::{DeviceRegistration, DeviceRegistrationResponse};
+use smith::utils::schema::{DeviceRegistration, DeviceRegistrationResponse, LanProbeAssignment};
 use sqlx::types::chrono::{DateTime, Utc};
 use sqlx::types::{Json as SqlxJson, chrono, ipnetwork};
 use sqlx::{PgConnection, PgPool};
@@ -1108,6 +1108,7 @@ pub struct DevicePollState {
     pub archived: bool,
     pub has_token: bool,
     now: DateTime<Utc>,
+    pub lan_probe: Option<SqlxJson<LanProbeAssignment>>,
 }
 
 impl DevicePollState {
@@ -1251,11 +1252,18 @@ pub async fn load_device_poll_state(
 ) -> Result<Option<DevicePollState>, sqlx::Error> {
     sqlx::query_as!(
         DevicePollState,
-        r#"SELECT release_id, target_release_id, target_release_id_set_at,
-            target_release_eligible_at, download_slot_release_id, download_slot_at,
-            ip_address_id, settings_version, approved, archived,
-            (token IS NOT NULL) AS "has_token!", NOW() AS "now!"
-        FROM device WHERE id = $1"#,
+        r#"SELECT d.release_id, d.target_release_id, d.target_release_id_set_at,
+            d.target_release_eligible_at, d.download_slot_release_id, d.download_slot_at,
+            d.ip_address_id, d.settings_version, d.approved, d.archived,
+            (d.token IS NOT NULL) AS "has_token!", NOW() AS "now!",
+            -- Handed out on every poll in the window, so a device polling every
+            -- 20 s gets it once its peers have theirs too; smithd runs it once.
+            CASE WHEN a.assigned_at > NOW() - INTERVAL '1 minute'
+                THEN jsonb_build_object('run', a.run, 'peers', a.peers)
+            END AS "lan_probe: SqlxJson<LanProbeAssignment>"
+        FROM device d
+        LEFT JOIN lan_probe_assignment a ON a.device_id = d.id
+        WHERE d.id = $1"#,
         device_id
     )
     .fetch_optional(pool)

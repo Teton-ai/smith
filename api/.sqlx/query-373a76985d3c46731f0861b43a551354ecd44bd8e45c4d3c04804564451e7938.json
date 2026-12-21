@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM device_interface_address WHERE device_id = $1\n           RETURNING gateway_mac::text, network(address)::text AS network",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "gateway_mac",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "network",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "373a76985d3c46731f0861b43a551354ecd44bd8e45c4d3c04804564451e7938"
+}

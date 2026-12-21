@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lan_probe\n               (device_id, peer_id, address, reachable, outcome, rtt_ms, gateway_mac, network)\n           SELECT DISTINCT ON (peer.id, r.address)\n                  $1, peer.id, r.address, r.reachable, r.outcome, r.rtt_ms,\n                  lan.gateway_mac, lan.network\n           FROM UNNEST($2::text[], $3::inet[], $4::bool[], $5::text[], $6::int[])\n                AS r(serial_number, address, reachable, outcome, rtt_ms)\n           JOIN device peer ON peer.serial_number = r.serial_number\n           LEFT JOIN LATERAL (\n               SELECT dia.gateway_mac, network(dia.address) AS network\n               FROM device_interface_address dia\n               WHERE dia.device_id = $1 AND dia.gateway_mac IS NOT NULL\n                 AND dia.address >>= r.address\n               LIMIT 1\n           ) lan ON true\n           ON CONFLICT (device_id, peer_id, address) DO UPDATE SET\n               reachable = EXCLUDED.reachable,\n               outcome = EXCLUDED.outcome,\n               rtt_ms = EXCLUDED.rtt_ms,\n               gateway_mac = EXCLUDED.gateway_mac,\n               network = EXCLUDED.network,\n               checked_at = NOW()",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "TextArray",
+        "InetArray",
+        "BoolArray",
+        "TextArray",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3aae5be0d3399adf759476225456cdf6a269282644bd651bea14da7959290868"
+}

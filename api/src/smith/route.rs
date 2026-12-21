@@ -251,6 +251,7 @@ pub async fn home(
         target_release_id,
         services,
         restart_pending: fetched.restart_pending,
+        lan_probe: poll_state.lan_probe.clone().map(|assignment| assignment.0),
     };
 
     let known_release_id = poll_state.release_id;

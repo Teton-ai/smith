@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::time;
 use tracing::{error, info, warn};
+use uuid::Uuid;
 
 mod link;
 pub use link::LinkDelay;
@@ -46,6 +47,7 @@ const CMD_ID_GET_VARIABLES: i32 = -1;
 const CMD_ID_UPDATE_SYSTEM_INFO: i32 = -2;
 const CMD_ID_GET_NETWORK: i32 = -4;
 const CMD_ID_REPORT_NM_PROFILES: i32 = -6;
+const CMD_ID_PROBE_LAN: i32 = -8;
 const BACKOFF_BASE: Duration = Duration::from_secs(20);
 // The retry wait stays below the unit's 10 min WatchdogSec.
 const BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
@@ -199,6 +201,8 @@ struct Postman {
     failing_since: Option<Instant>,
     poll_mode: PollMode,
     services_to_check: Vec<ServiceCheck>,
+    /// The api hands a LAN probe run out on every poll for a while.
+    last_lan_probe_run: Option<Uuid>,
     last_poll: watch::Sender<Option<time::Instant>>,
     link: LinkMonitor,
     link_delay: watch::Sender<Option<LinkDelay>>,
@@ -245,6 +249,7 @@ impl Postman {
             failing_since: None,
             poll_mode: PollMode::Idle,
             services_to_check: Vec::new(),
+            last_lan_probe_run: None,
             last_poll: watches.last_poll,
             link: LinkMonitor::default(),
             link_delay: watches.link_delay,
@@ -361,6 +366,17 @@ impl Postman {
 
                     if let Some(target_release_id) = target_release_id {
                         self.magic.set_target_release_id(target_release_id).await;
+                    }
+
+                    if let Some(assignment) = response.lan_probe
+                        && self.last_lan_probe_run != Some(assignment.run)
+                    {
+                        self.last_lan_probe_run = Some(assignment.run);
+                        let commander = self.commander.clone();
+                        tokio::spawn(async move {
+                            let result = network::probe_lan(CMD_ID_PROBE_LAN, assignment).await;
+                            commander.insert_result(vec![result]).await;
+                        });
                     }
 
                     let has_commands = !response.commands.is_empty();

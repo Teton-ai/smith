@@ -46,6 +46,54 @@ impl HomePost {
     }
 }
 
+/// Peers to probe on the LAN, handed out on `/smith/home` instead of as a
+/// command so these routine checks stay out of the device's command history.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanProbeAssignment {
+    /// Handed out on every poll for a short while; a device runs each run once.
+    pub run: uuid::Uuid,
+    pub peers: Vec<LanPeer>,
+}
+
+/// A device on the same LAN to try to reach, at its addresses on that LAN.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanPeer {
+    pub serial_number: String,
+    pub addresses: Vec<std::net::IpAddr>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanProbe {
+    pub serial_number: String,
+    pub address: std::net::IpAddr,
+    pub outcome: LanProbeOutcome,
+    /// Until the peer answered, accepting or refusing.
+    pub rtt_ms: Option<u32>,
+}
+
+/// How a TCP connection to the peer's probe listener ended.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanProbeOutcome {
+    Connected,
+    /// The peer answered but wasn't listening, e.g. an older smithd.
+    Refused,
+    TimedOut,
+    Unreachable,
+    Failed,
+}
+
+impl LanProbeOutcome {
+    /// `None` when the probe can't tell: the peer wasn't listening, or the
+    /// connection failed for a reason that says nothing about the path.
+    pub fn reachable(self) -> Option<bool> {
+        match self {
+            Self::Connected => Some(true),
+            Self::TimedOut | Self::Unreachable => Some(false),
+            Self::Refused | Self::Failed => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 pub struct CreateSession {
     pub token: String,
@@ -246,6 +294,9 @@ pub enum SafeCommandRx {
         applied_version: i32,
         reverted: bool,
         report: Box<SettingsReport>,
+    },
+    ProbeLan {
+        results: Vec<LanProbe>,
     },
     /// Fallback for any report this build doesn't recognize; ignored by the api.
     Unknown,
@@ -459,6 +510,8 @@ pub struct HomePostResponse {
     pub services: Vec<ServiceCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_probe: Option<LanProbeAssignment>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -897,6 +950,7 @@ mod tests {
                 name: "smithd".to_string(),
             }],
             restart_pending: false,
+            lan_probe: None,
         };
 
         let fixture: Value =
