@@ -15,11 +15,12 @@ const LAN_TAG: &str = "lan";
 #[utoipa::path(
     get,
     path = "/devices/{serial_number}/lans",
-    description = "Local networks the device is on, with the other devices on each. LANs are \
-                   inferred from the devices' reported default gateways: devices whose gateway \
-                   has the same MAC address and whose address is in the same subnet share a LAN. \
-                   Requires smithd to report interface prefixes and gateways; devices on older \
-                   versions are not listed.",
+    description = "The local network the device is on, with the other devices on it, as a list \
+                   of at most one LAN. A device's LAN is the one of its default route: devices \
+                   whose default gateway has the same MAC address and whose address is in the \
+                   same subnet share a LAN. Requires smithd to report interface prefixes and \
+                   gateways; devices on older versions are not listed, nor are devices with \
+                   several gateways until smithd reports route metrics.",
     params(
         ("serial_number" = String, Path),
     ),
@@ -42,37 +43,29 @@ pub async fn get_lans_for_device(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    // Scoped to one device's LANs so the lookup stays on the LAN index instead of
-    // scanning every device's addresses.
     let rows = sqlx::query!(
         r#"
-        WITH own AS (
-            SELECT DISTINCT dia.gateway_mac, network(dia.address) AS network
-            FROM device_interface_address dia
-            JOIN device d ON d.id = dia.device_id
-            WHERE d.serial_number = $1
-              AND dia.gateway_mac IS NOT NULL
-        )
         SELECT
-            dia.gateway_mac::text AS "gateway_mac!",
-            network(dia.address)::text AS "network!",
-            host(dia.gateway_ip) AS "gateway_ip!",
-            dia.interface,
-            host(dia.address) AS "address!",
+            lan.gateway_mac::text AS "gateway_mac!",
+            lan.network::text AS "network!",
+            host(lan.gateway_ip) AS "gateway_ip!",
+            m.interface,
+            host(m.address) AS "address!",
             d.id,
             d.serial_number,
             d.last_ping,
             d.last_ping > NOW() - INTERVAL '3 minutes' AS "online!",
             host(ip.ip_address) AS public_ip,
             ip.name AS public_ip_name
-        FROM own
-        JOIN device_interface_address dia
-          ON dia.gateway_mac = own.gateway_mac
-         AND network(dia.address) = own.network
-        JOIN device d ON d.id = dia.device_id
+        FROM lan_member own
+        JOIN device own_device ON own_device.id = own.device_id
+        JOIN lan ON lan.id = own.lan_id
+        JOIN lan_member m ON m.lan_id = lan.id
+        JOIN device d ON d.id = m.device_id
         LEFT JOIN ip_address ip ON ip.id = d.ip_address_id
-        WHERE NOT d.archived
-        ORDER BY 1, 2, d.serial_number, dia.interface
+        WHERE own_device.serial_number = $1
+          AND NOT d.archived
+        ORDER BY d.serial_number
         "#,
         serial_number
     )
@@ -83,7 +76,7 @@ pub async fn get_lans_for_device(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    // Rows are ordered by (gateway_mac, network), so each LAN is a contiguous run.
+    // A device is on at most one LAN, so every row belongs to the same one.
     let mut lans: Vec<Lan> = Vec::new();
     for row in rows {
         let key = format!("{}|{}", row.gateway_mac, row.network);
@@ -116,8 +109,8 @@ pub async fn get_lans_for_device(
     get,
     path = "/lans",
     description = "Every local network in the fleet with how many devices are on it, largest \
-                   first. LANs are inferred the same way as for `/devices/{serial_number}/lans`; \
-                   fetch a LAN's devices with `/lans/devices`.",
+                   first. LANs without devices are left out. LANs are defined the same way as for \
+                   `/devices/{serial_number}/lans`; fetch a LAN's devices with `/lans/devices`.",
     responses(
         (status = 200, description = "LANs without their devices", body = LanSummaryListResponse),
         (status = 403, description = "Forbidden"),
@@ -138,32 +131,30 @@ pub async fn get_lans(
 
     let rows = sqlx::query!(
         r#"
-        WITH lan AS (
+        WITH counts AS (
             SELECT
-                dia.gateway_mac,
-                network(dia.address) AS network,
-                MIN(host(dia.gateway_ip)) AS gateway_ip,
-                COUNT(DISTINCT d.id) AS device_count,
-                COUNT(DISTINCT d.id) FILTER (WHERE d.last_ping > NOW() - INTERVAL '3 minutes')
+                m.lan_id,
+                COUNT(*) AS device_count,
+                COUNT(*) FILTER (WHERE d.last_ping > NOW() - INTERVAL '3 minutes')
                     AS online_count,
                 MIN(d.ip_address_id) AS ip_address_id
-            FROM device_interface_address dia
-            JOIN device d ON d.id = dia.device_id
-            WHERE dia.gateway_mac IS NOT NULL
-              AND NOT d.archived
-            GROUP BY dia.gateway_mac, network(dia.address)
+            FROM lan_member m
+            JOIN device d ON d.id = m.device_id
+            WHERE NOT d.archived
+            GROUP BY m.lan_id
         )
         SELECT
             lan.gateway_mac::text AS "gateway_mac!",
             lan.network::text AS "network!",
-            lan.gateway_ip AS "gateway_ip!",
-            lan.device_count AS "device_count!",
-            lan.online_count AS "online_count!",
+            host(lan.gateway_ip) AS "gateway_ip!",
+            counts.device_count AS "device_count!",
+            counts.online_count AS "online_count!",
             host(ip.ip_address) AS public_ip,
             ip.name AS public_ip_name
-        FROM lan
-        LEFT JOIN ip_address ip ON ip.id = lan.ip_address_id
-        ORDER BY lan.device_count DESC, 2, 1
+        FROM counts
+        JOIN lan ON lan.id = counts.lan_id
+        LEFT JOIN ip_address ip ON ip.id = counts.ip_address_id
+        ORDER BY counts.device_count DESC, 2, 1
         "#
     )
     .fetch_all(&state.pg_pool)
@@ -238,24 +229,25 @@ pub async fn get_lan(
     let rows = sqlx::query!(
         r#"
         SELECT
-            dia.gateway_mac::text AS "gateway_mac!",
-            network(dia.address)::text AS "network!",
-            host(dia.gateway_ip) AS "gateway_ip!",
-            dia.interface,
-            host(dia.address) AS "address!",
+            lan.gateway_mac::text AS "gateway_mac!",
+            lan.network::text AS "network!",
+            host(lan.gateway_ip) AS "gateway_ip!",
+            m.interface,
+            host(m.address) AS "address!",
             d.id,
             d.serial_number,
             d.last_ping,
             d.last_ping > NOW() - INTERVAL '3 minutes' AS "online!",
             host(ip.ip_address) AS public_ip,
             ip.name AS public_ip_name
-        FROM device_interface_address dia
-        JOIN device d ON d.id = dia.device_id
+        FROM lan
+        JOIN lan_member m ON m.lan_id = lan.id
+        JOIN device d ON d.id = m.device_id
         LEFT JOIN ip_address ip ON ip.id = d.ip_address_id
-        WHERE dia.gateway_mac = $1::text::macaddr
-          AND network(dia.address) = $2::text::cidr
+        WHERE lan.gateway_mac = $1::text::macaddr
+          AND lan.network = $2::text::cidr
           AND NOT d.archived
-        ORDER BY d.serial_number, dia.interface
+        ORDER BY d.serial_number
         "#,
         query.gateway_mac,
         query.network,

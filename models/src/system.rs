@@ -48,6 +48,10 @@ pub struct NetworkItem {
 pub struct Gateway {
     pub ip: String,
     pub mac_address: Option<String>,
+    /// Route metric; the lowest across interfaces is the device's default route.
+    /// Missing on older smithd versions.
+    #[serde(default)]
+    pub metric: Option<u32>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

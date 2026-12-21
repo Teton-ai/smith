@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            dia.gateway_mac::text AS \"gateway_mac!\",\n            network(dia.address)::text AS \"network!\",\n            host(dia.gateway_ip) AS \"gateway_ip!\",\n            dia.interface,\n            host(dia.address) AS \"address!\",\n            d.id,\n            d.serial_number,\n            d.last_ping,\n            d.last_ping > NOW() - INTERVAL '3 minutes' AS \"online!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM device_interface_address dia\n        JOIN device d ON d.id = dia.device_id\n        LEFT JOIN ip_address ip ON ip.id = d.ip_address_id\n        WHERE dia.gateway_mac = $1::text::macaddr\n          AND network(dia.address) = $2::text::cidr\n          AND NOT d.archived\n        ORDER BY d.serial_number, dia.interface\n        ",
+  "query": "\n        SELECT\n            lan.gateway_mac::text AS \"gateway_mac!\",\n            lan.network::text AS \"network!\",\n            host(lan.gateway_ip) AS \"gateway_ip!\",\n            m.interface,\n            host(m.address) AS \"address!\",\n            d.id,\n            d.serial_number,\n            d.last_ping,\n            d.last_ping > NOW() - INTERVAL '3 minutes' AS \"online!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM lan\n        JOIN lan_member m ON m.lan_id = lan.id\n        JOIN device d ON d.id = m.device_id\n        LEFT JOIN ip_address ip ON ip.id = d.ip_address_id\n        WHERE lan.gateway_mac = $1::text::macaddr\n          AND lan.network = $2::text::cidr\n          AND NOT d.archived\n        ORDER BY d.serial_number\n        ",
   "describe": {
     "columns": [
       {
@@ -79,5 +79,5 @@
       true
     ]
   },
-  "hash": "075d64cc69ce14c97638bc4abe3af404655c62d2d4036ed544ac5ca47b4edad6"
+  "hash": "a559a921adb4f642235326260ea2f72ccaee26350d30cec30d9c576c385621b3"
 }

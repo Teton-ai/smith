@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        WITH own AS (\n            SELECT DISTINCT dia.gateway_mac, network(dia.address) AS network\n            FROM device_interface_address dia\n            JOIN device d ON d.id = dia.device_id\n            WHERE d.serial_number = $1\n              AND dia.gateway_mac IS NOT NULL\n        )\n        SELECT\n            dia.gateway_mac::text AS \"gateway_mac!\",\n            network(dia.address)::text AS \"network!\",\n            host(dia.gateway_ip) AS \"gateway_ip!\",\n            dia.interface,\n            host(dia.address) AS \"address!\",\n            d.id,\n            d.serial_number,\n            d.last_ping,\n            d.last_ping > NOW() - INTERVAL '3 minutes' AS \"online!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM own\n        JOIN device_interface_address dia\n          ON dia.gateway_mac = own.gateway_mac\n         AND network(dia.address) = own.network\n        JOIN device d ON d.id = dia.device_id\n        LEFT JOIN ip_address ip ON ip.id = d.ip_address_id\n        WHERE NOT d.archived\n        ORDER BY 1, 2, d.serial_number, dia.interface\n        ",
+  "query": "\n        SELECT\n            lan.gateway_mac::text AS \"gateway_mac!\",\n            lan.network::text AS \"network!\",\n            host(lan.gateway_ip) AS \"gateway_ip!\",\n            m.interface,\n            host(m.address) AS \"address!\",\n            d.id,\n            d.serial_number,\n            d.last_ping,\n            d.last_ping > NOW() - INTERVAL '3 minutes' AS \"online!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM lan_member own\n        JOIN device own_device ON own_device.id = own.device_id\n        JOIN lan ON lan.id = own.lan_id\n        JOIN lan_member m ON m.lan_id = lan.id\n        JOIN device d ON d.id = m.device_id\n        LEFT JOIN ip_address ip ON ip.id = d.ip_address_id\n        WHERE own_device.serial_number = $1\n          AND NOT d.archived\n        ORDER BY d.serial_number\n        ",
   "describe": {
     "columns": [
       {
@@ -78,5 +78,5 @@
       true
     ]
   },
-  "hash": "4fd29cadf45c4e8a0b250c111886b084f4bfdbaba59362b6e37e101c95692dc5"
+  "hash": "8e2628a80f17e93454e8c2e4949d3c6919cc7a52e3d6417e92d7ac1e70ba7c84"
 }

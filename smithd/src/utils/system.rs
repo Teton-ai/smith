@@ -61,6 +61,8 @@ pub struct NetworkItem {
 pub struct Gateway {
     pub ip: String,
     pub mac_address: Option<String>,
+    /// Route metric; the lowest across interfaces is the device's default route.
+    pub metric: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]
@@ -377,10 +379,13 @@ async fn get_network_info() -> Network {
                 .mac
                 .map_or_else(|| "Unknown".to_owned(), |mac| mac.to_string())
         };
-        let gateway = gateways.remove(&interface.name).map(|ip| Gateway {
-            ip: ip.to_string(),
-            mac_address: find_arp_mac(&arp, ip, &interface.name),
-        });
+        let gateway = gateways
+            .remove(&interface.name)
+            .map(|(metric, ip)| Gateway {
+                ip: ip.to_string(),
+                mac_address: find_arp_mac(&arp, ip, &interface.name),
+                metric,
+            });
 
         interfaces.insert(
             interface.name.clone(),
@@ -398,7 +403,7 @@ async fn get_network_info() -> Network {
 
 /// Default IPv4 gateway per interface from `/proc/net/route`, keeping the lowest metric
 /// when an interface has several default routes.
-fn parse_default_gateways(routes: &str) -> HashMap<String, Ipv4Addr> {
+fn parse_default_gateways(routes: &str) -> HashMap<String, (u32, Ipv4Addr)> {
     const RTF_UP: u32 = 0x1;
     const RTF_GATEWAY: u32 = 0x2;
 
@@ -431,9 +436,6 @@ fn parse_default_gateways(routes: &str) -> HashMap<String, Ipv4Addr> {
         }
     }
     gateways
-        .into_iter()
-        .map(|(iface, (_, ip))| (iface, ip))
-        .collect()
 }
 
 /// MAC of `ip` on `iface` from `/proc/net/arp`, skipping incomplete entries.
@@ -619,9 +621,15 @@ IP address       HW type     Flags       HW address            Mask     Device
     #[test]
     fn parses_default_gateways() {
         let gateways = parse_default_gateways(ROUTES);
-        assert_eq!(gateways.get("wlan0"), Some(&Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(
+            gateways.get("wlan0"),
+            Some(&(600, Ipv4Addr::new(192, 168, 1, 1)))
+        );
         // Malformed line is skipped, the remaining default route wins.
-        assert_eq!(gateways.get("eth0"), Some(&Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(
+            gateways.get("eth0"),
+            Some(&(100, Ipv4Addr::new(10, 0, 0, 1)))
+        );
         assert!(!gateways.contains_key("docker0"));
     }
 
@@ -633,7 +641,10 @@ eth0\t00000000\t0200000A\t0003\t0\t0\t50\t00000000
 eth0\t00000000\t0300000A\t0003\t0\t0\t200\t00000000
 ";
         let gateways = parse_default_gateways(routes);
-        assert_eq!(gateways.get("eth0"), Some(&Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(
+            gateways.get("eth0"),
+            Some(&(50, Ipv4Addr::new(10, 0, 0, 2)))
+        );
     }
 
     #[test]

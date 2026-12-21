@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH counts AS (\n            SELECT\n                m.lan_id,\n                COUNT(*) AS device_count,\n                COUNT(*) FILTER (WHERE d.last_ping > NOW() - INTERVAL '3 minutes')\n                    AS online_count,\n                MIN(d.ip_address_id) AS ip_address_id\n            FROM lan_member m\n            JOIN device d ON d.id = m.device_id\n            WHERE NOT d.archived\n            GROUP BY m.lan_id\n        )\n        SELECT\n            lan.gateway_mac::text AS \"gateway_mac!\",\n            lan.network::text AS \"network!\",\n            host(lan.gateway_ip) AS \"gateway_ip!\",\n            counts.device_count AS \"device_count!\",\n            counts.online_count AS \"online_count!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM counts\n        JOIN lan ON lan.id = counts.lan_id\n        LEFT JOIN ip_address ip ON ip.id = counts.ip_address_id\n        ORDER BY counts.device_count DESC, 2, 1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "gateway_mac!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "network!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "gateway_ip!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "device_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 4,
+        "name": "online_count!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 5,
+        "name": "public_ip",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "public_ip_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "4e2d822b43eef3af2945b421a273c038dd7b9a629b789721b710101c0683a8d9"
+}
