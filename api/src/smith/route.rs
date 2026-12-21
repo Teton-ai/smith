@@ -382,6 +382,16 @@ pub async fn download_file(
         }
     };
 
+    // Bytes devices are sent to fetch, not bytes transferred: a failed or
+    // resumed download counts the whole file each time it asks for a URL.
+    if let Some(size) = response
+        .headers()
+        .get("X-File-Size")
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+    {
+        metrics::counter!("smith_download_requested_bytes_total", size);
+    }
+
     Ok(response)
 }
 

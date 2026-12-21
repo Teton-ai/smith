@@ -1133,6 +1133,33 @@ impl DevicePollState {
     pub fn needs_auto_apply_settings(&self) -> bool {
         self.settings_version == 0 && !self.archived
     }
+
+    /// Seconds since the device could first move to its target: when the target
+    /// was set, or when its staggered bucket opened if that came later.
+    fn seconds_since_eligible(&self) -> Option<f64> {
+        let set_at = self.target_release_id_set_at?;
+        let since = self
+            .target_release_eligible_at
+            .map_or(set_at, |eligible_at| eligible_at.max(set_at));
+        Some(((self.now - since).num_milliseconds() as f64 / 1000.0).max(0.0))
+    }
+}
+
+enum SlotCheck {
+    Granted,
+    /// The IP's slots are taken, or another poll on the IP is checking them.
+    Waiting,
+    Error,
+}
+
+impl SlotCheck {
+    fn label(&self) -> &'static str {
+        match self {
+            SlotCheck::Granted => "granted",
+            SlotCheck::Waiting => "waiting",
+            SlotCheck::Error => "error",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1276,34 +1303,54 @@ pub async fn resolve_target_release(
             target,
             current,
         } => {
-            if cache.is_some_and(|c| c.is_download_slot_full(ip_address_id)) {
-                return Some(current);
-            }
-            let _slot_guard = match cache {
-                Some(cache) => {
-                    let Some(guard) = cache.try_enter_download_slot_check(ip_address_id) else {
-                        return Some(current);
-                    };
-                    if cache.is_download_slot_full(ip_address_id) {
-                        return Some(current);
+            let check = check_download_slot(device_id, ip_address_id, target, pool, cache).await;
+            metrics::increment_counter!("smith_download_slot_checks_total", "outcome" => check.label());
+            match check {
+                SlotCheck::Granted => {
+                    if let Some(waited) = row.seconds_since_eligible() {
+                        metrics::histogram!("smith_download_slot_wait_seconds", waited);
                     }
-                    Some(guard)
+                    Some(target)
                 }
-                None => None,
+                SlotCheck::Waiting | SlotCheck::Error => Some(current),
+            }
+        }
+    }
+}
+
+async fn check_download_slot(
+    device_id: i32,
+    ip_address_id: i64,
+    target: i32,
+    pool: &PgPool,
+    cache: Option<&crate::smith::HomeCache>,
+) -> SlotCheck {
+    if cache.is_some_and(|c| c.is_download_slot_full(ip_address_id)) {
+        return SlotCheck::Waiting;
+    }
+    let _slot_guard = match cache {
+        Some(cache) => {
+            let Some(guard) = cache.try_enter_download_slot_check(ip_address_id) else {
+                return SlotCheck::Waiting;
             };
-            match try_take_download_slot(pool, device_id, ip_address_id, target).await {
-                Ok(true) => Some(target),
-                Ok(false) => {
-                    if let Some(cache) = cache {
-                        cache.mark_download_slot_full(ip_address_id);
-                    }
-                    Some(current)
-                }
-                Err(err) => {
-                    tracing::error!(device_id, "Failed to take a download slot: {err:?}");
-                    Some(current)
-                }
+            if cache.is_download_slot_full(ip_address_id) {
+                return SlotCheck::Waiting;
             }
+            Some(guard)
+        }
+        None => None,
+    };
+    match try_take_download_slot(pool, device_id, ip_address_id, target).await {
+        Ok(true) => SlotCheck::Granted,
+        Ok(false) => {
+            if let Some(cache) = cache {
+                cache.mark_download_slot_full(ip_address_id);
+            }
+            SlotCheck::Waiting
+        }
+        Err(err) => {
+            tracing::error!(device_id, "Failed to take a download slot: {err:?}");
+            SlotCheck::Error
         }
     }
 }

@@ -26,6 +26,12 @@ pub fn setup_metrics_recorder() -> PrometheusHandle {
         1_073_741_824.0,
     ];
 
+    // 1 minute to 1 week.
+    const SLOT_WAIT_SECONDS: &[f64] = &[
+        60.0, 300.0, 900.0, 1_800.0, 3_600.0, 7_200.0, 21_600.0, 43_200.0, 86_400.0, 259_200.0,
+        604_800.0,
+    ];
+
     let handle = PrometheusBuilder::new()
         .set_buckets_for_metric(
             Matcher::Full("http_requests_duration_seconds".to_string()),
@@ -37,11 +43,20 @@ pub fn setup_metrics_recorder() -> PrometheusHandle {
             UPLOAD_BYTES,
         )
         .expect("error: failed to build prometheus recorder")
+        .set_buckets_for_metric(
+            Matcher::Full("smith_download_slot_wait_seconds".to_string()),
+            SLOT_WAIT_SECONDS,
+        )
+        .expect("error: failed to build prometheus recorder")
         .install_recorder()
         .expect("error: failed to install prometheus recorder");
 
     metrics::register_counter!("smith_home_rejected_total", "reason" => "queue_full");
     metrics::register_counter!("smith_home_rejected_total", "reason" => "wait_timeout");
+    metrics::register_counter!("smith_download_requested_bytes_total");
+    for outcome in ["granted", "waiting", "error"] {
+        metrics::register_counter!("smith_download_slot_checks_total", "outcome" => outcome);
+    }
 
     handle
 }
