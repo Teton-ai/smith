@@ -42,7 +42,7 @@ jobs:
 
       - name: Install libdbus-1-dev and pkg-config
         if: startsWith(matrix.os, 'ubuntu-')
-        run: sudo apt install libdbus-1-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
 
       - name: Build Release
         run: cargo build --package cli --target ${{ matrix.target }} --release
