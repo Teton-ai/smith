@@ -379,6 +379,7 @@ async fn start_main_server(
     // Every pre-existing network has zero ledger references until App API
     // seeds it, so this only runs once seeding is confirmed (network::gc).
     network::gc::spawn_sweeper(state.pg_pool.clone(), config.network_gc_interval_seconds);
+    lan::round::spawn_finisher(state.pg_pool.clone());
 
     let recorder_handle = metric::setup_metrics_recorder();
     metric::spawn_upload_permits_reporter(
@@ -464,6 +465,7 @@ async fn start_main_server(
         .routes(routes!(lan::route::get_lans_for_device))
         .routes(routes!(lan::route::get_lans))
         .routes(routes!(lan::route::get_lan))
+        .routes(routes!(lan::route::start_round))
         .routes(routes!(
             ip_address::route::get_ip_address_info,
             ip_address::route::update_ip_address
@@ -595,6 +597,7 @@ async fn start_main_server(
         .routes(routes!(smith::route::register_device))
         .routes(routes!(smith::route::home))
         .routes(routes!(smith::route::restart_poll))
+        .routes(routes!(lan::route::report_probes).layer(DefaultBodyLimit::max(1024 * 1024)))
         .routes(routes!(telemetry::route::modem))
         .routes(routes!(telemetry::route::victoria))
         .routes(routes!(smith::route::upload_file))

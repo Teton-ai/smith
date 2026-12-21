@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH done AS (\n               UPDATE lan_round r SET finished_at = NOW()\n               WHERE finished_at IS NULL\n                 AND (started_at < NOW() - make_interval(secs => $1)\n                      OR NOT EXISTS (SELECT 1 FROM lan_round_member m\n                                     WHERE m.round_id = r.id AND m.reported_at IS NULL))\n               RETURNING id, lan_id\n           ),\n           outcome AS (\n               SELECT done.lan_id, bool_and(p.reachable) AS all_ok, bool_or(p.reachable) AS any_ok\n               FROM done\n               JOIN lan_pair p ON p.round_id = done.id\n               GROUP BY done.lan_id\n           ),\n           status AS (\n               UPDATE lan SET status = CASE WHEN outcome.all_ok THEN 'open'\n                                            WHEN NOT outcome.any_ok THEN 'closed'\n                                            ELSE 'mixed' END\n               FROM outcome\n               WHERE lan.id = outcome.lan_id\n           )\n           SELECT COUNT(*) AS \"count!\" FROM done",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e513f0d1eb92de88fa36111e37f5b899c8c8b60c50d81aa69d4f0a1b2e87e168"
+}

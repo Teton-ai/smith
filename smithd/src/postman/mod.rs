@@ -199,6 +199,7 @@ struct Postman {
     failing_since: Option<Instant>,
     poll_mode: PollMode,
     services_to_check: Vec<ServiceCheck>,
+    lan_rounds: crate::lan::Rounds,
     last_poll: watch::Sender<Option<time::Instant>>,
     link: LinkMonitor,
     link_delay: watch::Sender<Option<LinkDelay>>,
@@ -245,6 +246,7 @@ impl Postman {
             failing_since: None,
             poll_mode: PollMode::Idle,
             services_to_check: Vec::new(),
+            lan_rounds: crate::lan::Rounds::default(),
             last_poll: watches.last_poll,
             link: LinkMonitor::default(),
             link_delay: watches.link_delay,
@@ -361,6 +363,15 @@ impl Postman {
 
                     if let Some(target_release_id) = target_release_id {
                         self.magic.set_target_release_id(target_release_id).await;
+                    }
+
+                    if let Some(round) = response.lan_round {
+                        let reporter = crate::lan::Reporter {
+                            hostname: self.hostname.clone(),
+                            session: self.session.clone(),
+                            token: self.token.clone(),
+                        };
+                        self.lan_rounds.on_poll(round, reporter);
                     }
 
                     let has_commands = !response.commands.is_empty();

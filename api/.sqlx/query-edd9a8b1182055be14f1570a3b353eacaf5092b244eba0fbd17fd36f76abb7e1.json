@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lan_round (lan_id) VALUES ($1)\n           ON CONFLICT (lan_id) WHERE finished_at IS NULL DO NOTHING\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "edd9a8b1182055be14f1570a3b353eacaf5092b244eba0fbd17fd36f76abb7e1"
+}

@@ -1,3 +1,4 @@
+pub mod round;
 pub mod route;
 
 use anyhow::Result;
@@ -136,11 +137,11 @@ async fn record_lan_member(
         sqlx::query!("DELETE FROM lan_member WHERE device_id = $1", device_id)
             .execute(&mut *conn)
             .await?;
-        return Ok(());
+        return round::forget_other_lans(conn, device_id, None).await;
     };
 
     let network = IpNetwork::new(route.address.network(), route.address.prefix())?;
-    sqlx::query!(
+    let lan_id = sqlx::query_scalar!(
         r#"WITH lan AS (
                INSERT INTO lan (gateway_mac, network, gateway_ip)
                VALUES ($2::text::macaddr, $3, $4)
@@ -154,7 +155,8 @@ async fn record_lan_member(
                interface = EXCLUDED.interface,
                address = EXCLUDED.address,
                joined_at = CASE WHEN lan_member.lan_id = EXCLUDED.lan_id
-                                THEN lan_member.joined_at ELSE NOW() END"#,
+                                THEN lan_member.joined_at ELSE NOW() END
+           RETURNING lan_id"#,
         device_id,
         route.gateway_mac,
         network,
@@ -162,10 +164,10 @@ async fn record_lan_member(
         route.interface,
         route.address,
     )
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
 
-    Ok(())
+    round::forget_other_lans(conn, device_id, Some(lan_id)).await
 }
 
 fn is_link_local(ip: IpAddr) -> bool {

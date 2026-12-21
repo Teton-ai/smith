@@ -243,6 +243,13 @@ pub async fn home(
         })
         .unwrap_or_default();
 
+    let lan_round = crate::lan::round::for_device(&state.pg_pool, device.id)
+        .await
+        .inspect_err(|err| {
+            error!(device_id = device.id, "Error fetching LAN round: {err:?}");
+        })
+        .unwrap_or_default();
+
     let response = HomePostResponse {
         timestamp: SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -251,6 +258,7 @@ pub async fn home(
         target_release_id,
         services,
         restart_pending: fetched.restart_pending,
+        lan_round,
     };
 
     let known_release_id = poll_state.release_id;

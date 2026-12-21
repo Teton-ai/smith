@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO lan_round_member (round_id, device_id, address, peers)\n             VALUES ($1, $2, $3, $4)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4",
+        "Inet",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a16e0259bc8504739404e10da86867bd9828a2f019188a8311b96f7bf25ef688"
+}

@@ -5,8 +5,12 @@ use utoipa::ToSchema;
 /// Devices whose default gateway has the same MAC and whose address is in the same subnet.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct Lan {
+    pub id: i32,
     /// Stable identifier derived from `gateway_mac` and `network`.
     pub key: String,
+    /// Whether devices on the LAN can connect to each other, from its latest round:
+    /// `unknown`, `open`, `closed`, or `mixed` (some pairs can, some can't).
+    pub status: String,
     /// Subnet in CIDR notation, e.g. `192.168.1.0/24`.
     pub network: String,
     pub gateway_ip: String,
@@ -35,8 +39,12 @@ pub struct LanListResponse {
 /// A LAN without its members, for the fleet-wide overview.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct LanSummary {
+    pub id: i32,
     /// Stable identifier derived from `gateway_mac` and `network`.
     pub key: String,
+    /// Whether devices on the LAN can connect to each other, from its latest round:
+    /// `unknown`, `open`, `closed`, or `mixed` (some pairs can, some can't).
+    pub status: String,
     /// Subnet in CIDR notation, e.g. `192.168.1.0/24`.
     pub network: String,
     pub gateway_ip: String,
@@ -51,4 +59,11 @@ pub struct LanSummary {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct LanSummaryListResponse {
     pub lans: Vec<LanSummary>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct LanRoundStarted {
+    pub id: i32,
+    /// Devices taking part: online, and on a smithd version that probes.
+    pub devices: usize,
 }

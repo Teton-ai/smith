@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE lan_round_member SET reported_at = NOW() WHERE round_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6857abfbcb6f87cfd7a14323396b2dc4d11ce5e2f7b970bf696b3d07f1c8e06a"
+}

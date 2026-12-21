@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT\n            lan.id AS lan_id,\n            lan.status,\n            lan.gateway_mac::text AS \"gateway_mac!\",\n            lan.network::text AS \"network!\",\n            host(lan.gateway_ip) AS \"gateway_ip!\",\n            m.interface,\n            host(m.address) AS \"address!\",\n            d.id,\n            d.serial_number,\n            d.last_ping,\n            d.last_ping > NOW() - INTERVAL '3 minutes' AS \"online!\",\n            host(ip.ip_address) AS public_ip,\n            ip.name AS public_ip_name\n        FROM lan\n        JOIN lan_member m ON m.lan_id = lan.id\n        JOIN device d ON d.id = m.device_id\n        LEFT JOIN ip_address ip ON ip.id = d.ip_address_id\n        WHERE lan.gateway_mac = $1::text::macaddr\n          AND lan.network = $2::text::cidr\n          AND NOT d.archived\n        ORDER BY d.serial_number\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lan_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "status",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "gateway_mac!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "network!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "gateway_ip!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "interface",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "address!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
+        "name": "id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 8,
+        "name": "serial_number",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "last_ping",
+        "type_info": "Timestamptz"
+      },
+      {
+        "ordinal": 10,
+        "name": "online!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 11,
+        "name": "public_ip",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 12,
+        "name": "public_ip_name",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      false,
+      null,
+      false,
+      false,
+      true,
+      null,
+      null,
+      true
+    ]
+  },
+  "hash": "ff4c01313974efbf85c3c71518ddebc1392ebd25aa5eee8aaab80330961075d9"
+}

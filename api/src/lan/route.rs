@@ -1,11 +1,15 @@
 use crate::State;
+use crate::handlers::AuthedDevice;
 use crate::middlewares::authorization;
 use crate::user::CurrentUser;
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use models::lan::{Lan, LanDevice, LanListResponse, LanSummary, LanSummaryListResponse};
+use models::lan::{
+    Lan, LanDevice, LanListResponse, LanRoundStarted, LanSummary, LanSummaryListResponse,
+};
 use serde::Deserialize;
+use smith::utils::schema::LanProbeReport;
 use sqlx::types::ipnetwork::IpNetwork;
 use tracing::error;
 use utoipa::IntoParams;
@@ -46,6 +50,8 @@ pub async fn get_lans_for_device(
     let rows = sqlx::query!(
         r#"
         SELECT
+            lan.id AS lan_id,
+            lan.status,
             lan.gateway_mac::text AS "gateway_mac!",
             lan.network::text AS "network!",
             host(lan.gateway_ip) AS "gateway_ip!",
@@ -93,7 +99,9 @@ pub async fn get_lans_for_device(
         match lans.last_mut() {
             Some(lan) if lan.key == key => lan.devices.push(device),
             _ => lans.push(Lan {
+                id: row.lan_id,
                 key,
+                status: row.status,
                 network: row.network,
                 gateway_ip: row.gateway_ip,
                 gateway_mac: row.gateway_mac,
@@ -144,6 +152,8 @@ pub async fn get_lans(
             GROUP BY m.lan_id
         )
         SELECT
+            lan.id AS lan_id,
+            lan.status,
             lan.gateway_mac::text AS "gateway_mac!",
             lan.network::text AS "network!",
             host(lan.gateway_ip) AS "gateway_ip!",
@@ -167,7 +177,9 @@ pub async fn get_lans(
     let lans = rows
         .into_iter()
         .map(|row| LanSummary {
+            id: row.lan_id,
             key: format!("{}|{}", row.gateway_mac, row.network),
+            status: row.status,
             network: row.network,
             gateway_ip: row.gateway_ip,
             gateway_mac: row.gateway_mac,
@@ -229,6 +241,8 @@ pub async fn get_lan(
     let rows = sqlx::query!(
         r#"
         SELECT
+            lan.id AS lan_id,
+            lan.status,
             lan.gateway_mac::text AS "gateway_mac!",
             lan.network::text AS "network!",
             host(lan.gateway_ip) AS "gateway_ip!",
@@ -275,7 +289,9 @@ pub async fn get_lan(
             Some(lan) => lan.devices.push(device),
             None => {
                 lan = Some(Lan {
+                    id: row.lan_id,
                     key: format!("{}|{}", row.gateway_mac, row.network),
+                    status: row.status,
                     network: row.network,
                     gateway_ip: row.gateway_ip,
                     gateway_mac: row.gateway_mac,
@@ -286,4 +302,77 @@ pub async fn get_lan(
     }
 
     lan.map(Json).ok_or(StatusCode::NOT_FOUND)
+}
+
+#[utoipa::path(
+    post,
+    path = "/lans/{lan_id}/rounds",
+    description = "Starts a reachability round on the LAN: its online devices listen and probe \
+                   a few of their peers (every peer when the LAN is mixed) and the results set \
+                   the LAN's status. Takes about five minutes. Devices need a smithd version \
+                   that probes.",
+    params(
+        ("lan_id" = i32, Path),
+    ),
+    responses(
+        (status = 201, description = "Round started", body = LanRoundStarted),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "No such LAN"),
+        (status = 409, description = "A round is already running on this LAN"),
+        (status = 422, description = "Fewer than two devices can take part"),
+        (status = 500, description = "Failed to start the round", body = String),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = LAN_TAG
+)]
+pub async fn start_round(
+    Path(lan_id): Path<i32>,
+    Extension(state): Extension<State>,
+    Extension(current_user): Extension<CurrentUser>,
+) -> Result<(StatusCode, Json<LanRoundStarted>), StatusCode> {
+    if !authorization::check(current_user, "devices", "write") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    match super::round::start(&state.pg_pool, lan_id).await {
+        Ok(super::round::Started::Round { id, devices }) => {
+            Ok((StatusCode::CREATED, Json(LanRoundStarted { id, devices })))
+        }
+        Ok(super::round::Started::NoLan) => Err(StatusCode::NOT_FOUND),
+        Ok(super::round::Started::AlreadyRunning) => Err(StatusCode::CONFLICT),
+        Ok(super::round::Started::TooFewDevices) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+        Err(err) => {
+            error!("Failed to start LAN round: {err:?}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/smith/lan/probes",
+    responses(
+        (status = 204, description = "Results stored"),
+        (status = 409, description = "The round ended or the device isn't in it"),
+        (status = 500, description = "Results not stored; send them again"),
+    ),
+    security(
+        ("device_token" = [])
+    ),
+)]
+pub async fn report_probes(
+    device: AuthedDevice,
+    Extension(state): Extension<State>,
+    Json(report): Json<LanProbeReport>,
+) -> StatusCode {
+    match super::round::report(&state.pg_pool, device.id, &report).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::CONFLICT,
+        Err(err) => {
+            error!(device_id = device.id, "Failed to store LAN probes: {err:?}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
 }

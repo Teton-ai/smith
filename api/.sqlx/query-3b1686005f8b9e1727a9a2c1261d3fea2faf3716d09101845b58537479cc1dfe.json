@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT me.peers\n           FROM lan_round_member me\n           JOIN lan_round r ON r.id = me.round_id\n           JOIN lan_member cur ON cur.device_id = me.device_id AND cur.lan_id = r.lan_id\n           WHERE me.round_id = $1 AND me.device_id = $2 AND r.finished_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "peers",
+        "type_info": "Int4Array"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "3b1686005f8b9e1727a9a2c1261d3fea2faf3716d09101845b58537479cc1dfe"
+}

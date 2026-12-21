@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id,\n                  me.address,\n                  EXTRACT(EPOCH FROM NOW() - r.started_at)::float8 AS \"elapsed!\",\n                  p.serial_number AS \"peer_serial?\",\n                  pm.address AS \"peer_address?\"\n           FROM lan_round_member me\n           JOIN lan_round r ON r.id = me.round_id AND r.finished_at IS NULL\n           -- Only the round of the device's current LAN, if it moved during another.\n           JOIN lan_member cur ON cur.device_id = me.device_id AND cur.lan_id = r.lan_id\n           LEFT JOIN lan_round_member pm\n             ON pm.round_id = r.id AND pm.device_id = ANY(me.peers)\n           LEFT JOIN device p ON p.id = pm.device_id\n           WHERE me.device_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "address",
+        "type_info": "Inet"
+      },
+      {
+        "ordinal": 2,
+        "name": "elapsed!",
+        "type_info": "Float8"
+      },
+      {
+        "ordinal": 3,
+        "name": "peer_serial?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "peer_address?",
+        "type_info": "Inet"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false
+    ]
+  },
+  "hash": "1ac19c98792a28b7085c1d5f9f30389436227a298a4b20fa88fdc56c3d9a72fe"
+}

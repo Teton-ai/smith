@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT m.device_id, m.address, d.system_info->'smith'->>'version' AS version\n           FROM lan_member m\n           JOIN device d ON d.id = m.device_id\n           WHERE m.lan_id = $1\n             AND d.approved AND NOT d.archived AND d.token IS NOT NULL\n             AND d.last_ping > NOW() - INTERVAL '3 minutes'\n           ORDER BY m.device_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "address",
+        "type_info": "Inet"
+      },
+      {
+        "ordinal": 2,
+        "name": "version",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "993c772ed73036849b792f74eeb9d0dfb2ce198b02ba9a646bf80055fc24e5f6"
+}

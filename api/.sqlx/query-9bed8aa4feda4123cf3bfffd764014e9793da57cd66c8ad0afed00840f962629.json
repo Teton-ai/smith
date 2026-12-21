@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH lan AS (\n               INSERT INTO lan (gateway_mac, network, gateway_ip)\n               VALUES ($2::text::macaddr, $3, $4)\n               ON CONFLICT (gateway_mac, network) DO UPDATE SET gateway_ip = EXCLUDED.gateway_ip\n               RETURNING id\n           )\n           INSERT INTO lan_member (device_id, lan_id, interface, address)\n           SELECT $1, id, $5, $6 FROM lan\n           ON CONFLICT (device_id) DO UPDATE SET\n               lan_id = EXCLUDED.lan_id,\n               interface = EXCLUDED.interface,\n               address = EXCLUDED.address,\n               joined_at = CASE WHEN lan_member.lan_id = EXCLUDED.lan_id\n                                THEN lan_member.joined_at ELSE NOW() END\n           RETURNING lan_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "lan_id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text",
+        "Cidr",
+        "Inet",
+        "Text",
+        "Inet"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "9bed8aa4feda4123cf3bfffd764014e9793da57cd66c8ad0afed00840f962629"
+}

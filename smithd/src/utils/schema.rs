@@ -459,6 +459,64 @@ pub struct HomePostResponse {
     pub services: Vec<ServiceCheck>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_pending: bool,
+    /// Sent on every poll while the device's LAN round is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_round: Option<LanRound>,
+}
+
+/// A LAN reachability round: listen for peers' probes and probe the given peers.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanRound {
+    pub id: i32,
+    /// This device's address on the LAN, the only one it listens on.
+    pub address: std::net::IpAddr,
+    pub peers: Vec<LanPeer>,
+    /// Counted from this response, so devices that get the round late still line up.
+    pub probe_in_secs: u64,
+    pub listen_for_secs: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanPeer {
+    pub serial_number: String,
+    pub address: std::net::IpAddr,
+}
+
+/// Sent to `/smith/lan/probes` once the device probed its peers.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanProbeReport {
+    pub round_id: i32,
+    pub results: Vec<LanProbeResult>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LanProbeResult {
+    pub serial_number: String,
+    pub outcome: LanProbeOutcome,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LanProbeOutcome {
+    /// Connected and the peer answered with its serial.
+    Ok,
+    Timeout,
+    Unreachable,
+    /// Nothing listening: the peer isn't taking part. Says nothing about the network.
+    Refused,
+    /// Something else answered on the address. Says nothing about the network.
+    WrongPeer,
+}
+
+impl LanProbeOutcome {
+    /// Whether the peer was reachable, or `None` when the probe says nothing about the network.
+    pub fn reachable(self) -> Option<bool> {
+        match self {
+            Self::Ok => Some(true),
+            Self::Timeout | Self::Unreachable => Some(false),
+            Self::Refused | Self::WrongPeer => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -897,6 +955,7 @@ mod tests {
                 name: "smithd".to_string(),
             }],
             restart_pending: false,
+            lan_round: None,
         };
 
         let fixture: Value =

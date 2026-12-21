@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM lan_pair p\n         USING lan_round r\n         WHERE r.id = p.round_id\n           AND (p.from_device_id = $1 OR p.to_device_id = $1)\n           AND r.lan_id IS DISTINCT FROM $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "05679a0ecda9bd70d55edd2f4a222d7f7056264d8670836ca3dd4e2aae51d0d3"
+}
