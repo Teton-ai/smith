@@ -632,15 +632,29 @@ pub async fn confirm_full_rollout(
     // Devices that do not follow latest stay where they are: a fleet-wide
     // rollout must never move a pinned device. The rows stay locked until the
     // retarget so a concurrent pin is either seen here or waits for us, and the
-    // count reported below comes from the retarget itself.
+    // count reported below comes from the retarget itself. Canaries still
+    // targeting a newer, unyanked release under test are left alone: moving
+    // them here would downgrade them. Older in-progress deployments may be
+    // abandoned, so they don't hold their devices back.
     let follower_ids = sqlx::query_scalar!(
         "SELECT id FROM device
              WHERE device.release_id IN (
                 SELECT id FROM release WHERE distribution_id = $1
              )
              AND device.follow_latest
+             AND NOT EXISTS (
+                SELECT 1 FROM deployment_devices dd
+                JOIN deployment dep ON dep.id = dd.deployment_id
+                JOIN release newer ON newer.id = dep.release_id
+                WHERE dd.device_id = device.id
+                  AND dep.status = 'in_progress'
+                  AND (newer.created_at, newer.id) > (SELECT created_at, id FROM release WHERE id = $2)
+                  AND NOT newer.yanked
+                  AND device.target_release_id = newer.id
+             )
              FOR UPDATE",
-        release.distribution_id
+        release.distribution_id,
+        release_id
     )
     .fetch_all(&mut *tx)
     .await?;
@@ -1471,6 +1485,73 @@ pub(crate) mod tests {
             17,
             "a device without an IP is never held back"
         );
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs disposable Postgres; run with --test-threads=1"]
+    async fn full_rollout_leaves_newer_canaries_alone(pool: PgPool) -> anyhow::Result<()> {
+        let state = crate::State::test_state(pool.clone())?;
+        let [base, older, newer] = insert_releases(&pool).await?;
+        sqlx::query(
+            "UPDATE release SET draft = false,
+                 created_at = NOW() + (id - $1) * INTERVAL '1 minute'",
+        )
+        .bind(base)
+        .execute(&pool)
+        .await?;
+        let device = async |release_id| -> anyhow::Result<i32> {
+            insert_devices(&pool, 1, Some(release_id))
+                .await?
+                .first()
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("no device inserted"))
+        };
+        let follower = device(base).await?;
+        let older_canary = device(older).await?;
+        let newer_canary = device(newer).await?;
+        // Deploy to Selected moved this canary off the newer release.
+        let moved_canary = device(newer).await?;
+        sqlx::query(
+            "UPDATE device SET target_release_id = CASE WHEN id = $1 THEN $2 ELSE release_id END,
+                 follow_latest = true",
+        )
+        .bind(moved_canary)
+        .bind(base)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "WITH dep AS (
+                INSERT INTO deployment (release_id, status)
+                VALUES ($1, 'in_progress'), ($2, 'in_progress')
+                RETURNING id, release_id
+             )
+             INSERT INTO deployment_devices (deployment_id, device_id)
+             SELECT id, UNNEST(CASE WHEN release_id = $1 THEN ARRAY[$3] ELSE ARRAY[$4, $5] END)
+             FROM dep",
+        )
+        .bind(older)
+        .bind(newer)
+        .bind(older_canary)
+        .bind(newer_canary)
+        .bind(moved_canary)
+        .execute(&pool)
+        .await?;
+
+        confirm_full_rollout(older, &pool, state.config, None)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+
+        let target = |id: i32| {
+            sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT target_release_id FROM device WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+        };
+        assert_eq!(target(newer_canary).await?, Some(newer));
+        assert_eq!(target(moved_canary).await?, Some(older));
+        assert_eq!(target(follower).await?, Some(older));
         Ok(())
     }
 }
