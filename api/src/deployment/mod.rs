@@ -253,6 +253,26 @@ pub async fn get_deployment(
     .await?)
 }
 
+/// First key of the two key advisory lock that serializes deploys, confirms,
+/// rollbacks and finish now within one distribution. Interleaved, two
+/// redeploys deadlock on each other's canary rows, and a confirm waiting on a
+/// device row can miss canaries picked by a deploy that commits meanwhile.
+/// Shares the key space of `home::COMMAND_RESULT_LOCK` (2).
+const DISTRIBUTION_ROLLOUT_LOCK: i32 = 4;
+
+/// Must run before any row lock in the transaction so it cannot invert with them.
+async fn lock_distribution_rollouts(
+    conn: &mut sqlx::PgConnection,
+    release_id: i32,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, distribution_id) FROM release WHERE id = $2")
+        .bind(DISTRIBUTION_ROLLOUT_LOCK)
+        .bind(release_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn new_deployment(
     release_id: i32,
     request: Option<DeploymentRequest>,
@@ -261,6 +281,7 @@ pub async fn new_deployment(
     user_email: Option<&str>,
 ) -> Result<Deployment, ApiError> {
     let mut tx = pg_pool.begin().await?;
+    lock_distribution_rollouts(&mut tx, release_id).await?;
     let release = sqlx::query!(
         "SELECT distribution_id, draft, yanked, release_candidate FROM release WHERE id = $1",
         release_id
@@ -488,6 +509,7 @@ pub async fn confirm_full_rollout(
     user_email: Option<&str>,
 ) -> Result<Deployment, ApiError> {
     let mut tx = pg_pool.begin().await?;
+    lock_distribution_rollouts(&mut tx, release_id).await?;
 
     // Row lock so two confirms racing each other cannot both retarget the fleet.
     let deployment = sqlx::query_as!(
@@ -702,6 +724,7 @@ pub async fn rollback_release(
     }
 
     let mut tx = pg_pool.begin().await?;
+    lock_distribution_rollouts(&mut tx, release_id).await?;
 
     let source = sqlx::query!(
         "SELECT distribution_id, yanked, version FROM release WHERE id = $1 FOR UPDATE",
@@ -855,7 +878,10 @@ pub async fn finish_now(
     config: &Config,
     user_email: Option<&str>,
 ) -> Result<FinishNowResult, ApiError> {
-    let devices_released = release_waiting_devices(release_id, pg_pool).await?;
+    let mut tx = pg_pool.begin().await?;
+    lock_distribution_rollouts(&mut tx, release_id).await?;
+    let devices_released = release_waiting_devices(release_id, &mut *tx).await?;
+    tx.commit().await?;
 
     if devices_released > 0
         && let Some(deployment_slack_hook_url) = &config.deployment_slack_hook_url
