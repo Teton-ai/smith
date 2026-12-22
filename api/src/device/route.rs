@@ -5463,6 +5463,41 @@ mod device_revocation {
     /// must not authenticate them.
     #[sqlx::test]
     #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn recent_revocations_lists_revoked_and_archived_devices(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let revoked = insert_approved_device(&pool, "list-revoked", "token-1").await?;
+        let archived = insert_approved_device(&pool, "list-archived", "token-2").await?;
+        let expired = insert_approved_device(&pool, "list-expired", "token-3").await?;
+        insert_approved_device(&pool, "list-active", "token-4").await?;
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, revoked, user).await?;
+        record_device_archival(&mut tx, archived, user).await?;
+        record_device_revocation(&mut tx, expired, user).await?;
+        tx.commit().await?;
+        sqlx::query("UPDATE device SET revoked_at = NOW() - INTERVAL '2 hours' WHERE id = $1")
+            .bind(expired)
+            .execute(&pool)
+            .await?;
+        // Re-approval must not drop the entry: JWTs from before it still exist.
+        let mut tx = pool.begin().await?;
+        record_device_approval(&mut tx, revoked, user).await?;
+        tx.commit().await?;
+
+        let mut listed: Vec<i32> = crate::auth::route::recent_revocations(&pool, 3600)
+            .await?
+            .into_iter()
+            .map(|revocation| revocation.device_id)
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, [revoked, archived]);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
     async fn token_alone_does_not_authenticate(pool: PgPool) -> anyhow::Result<()> {
         let unapproved = insert_approved_device(&pool, "legacy-revoked", "legacy-token").await?;
         sqlx::query("UPDATE device SET approved = false WHERE id = $1")

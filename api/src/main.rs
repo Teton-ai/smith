@@ -533,6 +533,7 @@ async fn start_main_server(
             device::route::update_device_target_release
         ))
         .routes(routes!(device::route::get_ledger_for_device))
+        .routes(routes!(auth::route::revocations))
         .routes(routes!(
             device::route::approve_device,
             device::route::revoke_device_approval

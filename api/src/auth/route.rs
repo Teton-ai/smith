@@ -4,7 +4,9 @@ use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use tracing::error;
 
 const AUTH_TAG: &str = "auth";
@@ -98,6 +100,64 @@ pub async fn session(
         expires_in: state.device_jwt_signer.ttl_seconds(),
         token_type: "Bearer",
     }))
+}
+
+/// Extra time a revocation stays listed after every JWT minted before it should
+/// have expired, to cover verifiers that allow clock leeway.
+const REVOCATION_GRACE_SECONDS: u64 = 300;
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct DeviceRevocation {
+    pub device_id: i32,
+    /// JWTs issued to the device up to this time must be rejected.
+    pub revoked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct DeviceRevocations {
+    pub revocations: Vec<DeviceRevocation>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/auth/revocations",
+    responses(
+        (status = StatusCode::OK, description = "Devices revoked or archived recently enough that a JWT minted before may not have expired", body = DeviceRevocations),
+        (status = StatusCode::INTERNAL_SERVER_ERROR, description = "Failed to retrieve revocations"),
+    ),
+    security(
+        ("auth_token" = [])
+    ),
+    tag = AUTH_TAG
+)]
+pub async fn revocations(
+    Extension(state): Extension<State>,
+) -> Result<Json<DeviceRevocations>, StatusCode> {
+    let window_seconds = state.device_jwt_signer.ttl_seconds() + REVOCATION_GRACE_SECONDS;
+    let revocations = recent_revocations(&state.pg_pool, window_seconds)
+        .await
+        .map_err(|err| {
+            error!("Failed to get device revocations: {err:?}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(DeviceRevocations { revocations }))
+}
+
+pub(crate) async fn recent_revocations(
+    pool: &PgPool,
+    window_seconds: u64,
+) -> sqlx::Result<Vec<DeviceRevocation>> {
+    sqlx::query_as!(
+        DeviceRevocation,
+        r#"
+        SELECT id AS device_id, revoked_at AS "revoked_at!"
+        FROM device
+        WHERE revoked_at > NOW() - make_interval(secs => $1)
+        "#,
+        window_seconds as f64
+    )
+    .fetch_all(pool)
+    .await
 }
 
 /// `/.well-known/jwks.json` — public Ed25519 verification key for device JWTs.
