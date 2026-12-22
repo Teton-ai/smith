@@ -1,4 +1,5 @@
 use crate::State;
+use crate::auth::device_jwt::reject_jwts_issued_until;
 use crate::handlers::OpaqueAuthedDevice;
 use axum::http::StatusCode;
 use axum::http::header::CACHE_CONTROL;
@@ -109,8 +110,9 @@ const REVOCATION_GRACE_SECONDS: u64 = 300;
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct DeviceRevocation {
     pub device_id: i32,
-    /// JWTs issued to the device up to this time must be rejected.
-    pub revoked_at: DateTime<Utc>,
+    /// Reject the device's JWTs with an `iat` up to this time. Slightly later
+    /// than the revocation, so compare against it as is.
+    pub reject_jwts_issued_until: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -147,17 +149,23 @@ pub(crate) async fn recent_revocations(
     pool: &PgPool,
     window_seconds: u64,
 ) -> sqlx::Result<Vec<DeviceRevocation>> {
-    sqlx::query_as!(
-        DeviceRevocation,
+    let devices = sqlx::query!(
         r#"
-        SELECT id AS device_id, jwts_invalidated_at AS "revoked_at!"
+        SELECT id, jwts_invalidated_at AS "jwts_invalidated_at!"
         FROM device
         WHERE jwts_invalidated_at > NOW() - make_interval(secs => $1)
         "#,
         window_seconds as f64
     )
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(devices
+        .into_iter()
+        .map(|device| DeviceRevocation {
+            device_id: device.id,
+            reject_jwts_issued_until: reject_jwts_issued_until(device.jwts_invalidated_at),
+        })
+        .collect())
 }
 
 /// `/.well-known/jwks.json` — public Ed25519 verification key for device JWTs.

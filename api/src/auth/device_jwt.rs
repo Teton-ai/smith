@@ -1,7 +1,7 @@
 use anyhow::Context;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// `iat` is in whole seconds, and a JWT can be minted while the revocation is
-/// still committing. A device needs a new approval and registration to get a
-/// JWT after a revocation, which takes longer than this.
-const REVOCATION_MARGIN_SECONDS: i64 = 10;
+/// Covers a JWT minted while the revocation is still committing, and clock
+/// differences between the database and the server that minted it. A device
+/// needs a new approval and registration to get a JWT after a revocation, which
+/// normally takes longer than this.
+const REVOCATION_MARGIN: TimeDelta = TimeDelta::seconds(10);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceClaims {
@@ -24,12 +25,17 @@ pub struct DeviceClaims {
     pub exp: u64,
 }
 
+/// JWTs issued to the device up to this time must be rejected.
+pub fn reject_jwts_issued_until(jwts_invalidated_at: DateTime<Utc>) -> DateTime<Utc> {
+    jwts_invalidated_at + REVOCATION_MARGIN
+}
+
 /// Whether a JWT was issued before its device was last revoked or archived.
 /// Approving the device again must not revive it.
 pub fn is_jwt_invalidated(issued_at: u64, jwts_invalidated_at: Option<DateTime<Utc>>) -> bool {
     jwts_invalidated_at.is_some_and(|jwts_invalidated_at| {
         i64::try_from(issued_at).map_or(true, |issued_at| {
-            issued_at <= jwts_invalidated_at.timestamp() + REVOCATION_MARGIN_SECONDS
+            issued_at <= reject_jwts_issued_until(jwts_invalidated_at).timestamp()
         })
     })
 }
@@ -145,13 +151,13 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{REVOCATION_MARGIN_SECONDS, is_jwt_invalidated};
+    use super::{REVOCATION_MARGIN, is_jwt_invalidated};
     use chrono::DateTime;
 
     #[test]
     fn only_jwts_issued_after_the_revocation_are_kept() {
         let jwts_invalidated_at = DateTime::from_timestamp(1_000, 0);
-        let first_valid = 1_000 + REVOCATION_MARGIN_SECONDS as u64 + 1;
+        let first_valid = 1_000 + REVOCATION_MARGIN.num_seconds() as u64 + 1;
         assert!(!is_jwt_invalidated(900, None));
         assert!(is_jwt_invalidated(900, jwts_invalidated_at));
         assert!(is_jwt_invalidated(first_valid - 1, jwts_invalidated_at));

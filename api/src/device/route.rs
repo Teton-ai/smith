@@ -5336,6 +5336,7 @@ mod device_revocation {
     use crate::handlers::{AuthedDevice, device_by_opaque_token};
     use anyhow::Context;
     use axum::http::StatusCode;
+    use chrono::{DateTime, Utc};
     use smith::utils::schema::DeviceRegistration;
     use sqlx::PgPool;
 
@@ -5488,13 +5489,22 @@ mod device_revocation {
         record_device_approval(&mut tx, revoked, user).await?;
         tx.commit().await?;
 
-        let mut listed: Vec<i32> = crate::auth::route::recent_revocations(&pool, 3600)
+        let mut listed: Vec<_> = crate::auth::route::recent_revocations(&pool, 3600)
             .await?
             .into_iter()
-            .map(|revocation| revocation.device_id)
+            .map(|revocation| (revocation.device_id, revocation.reject_jwts_issued_until))
             .collect();
         listed.sort_unstable();
-        assert_eq!(listed, [revoked, archived]);
+        // The list must include the margin Smith applies to its own checks.
+        let expected: Vec<(i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, jwts_invalidated_at + INTERVAL '10 seconds' FROM device
+             WHERE id IN ($1, $2) ORDER BY id",
+        )
+        .bind(revoked)
+        .bind(archived)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(listed, expected);
         Ok(())
     }
 
