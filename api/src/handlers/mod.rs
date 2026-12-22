@@ -1,6 +1,7 @@
 pub mod packages;
 
 use crate::State;
+use crate::auth::device_jwt::issued_before_revocation;
 use axum::{
     async_trait,
     extract::{Extension, FromRequestParts},
@@ -17,15 +18,15 @@ use tracing::error;
 pub struct AuthedDevice {
     pub id: i32,
     pub serial_number: String,
-    /// The `token_sha256` claim of the JWT the device authenticated with, if
-    /// any. Handlers using `UncheckedAuthedDevice` must compare it with the
-    /// device's current token.
-    pub token_sha256: Option<String>,
+    /// `iat` of the JWT the device authenticated with, or `None` for an opaque
+    /// token. Handlers using `UncheckedAuthedDevice` must check it against the
+    /// device's last revocation.
+    pub jwt_issued_at: Option<u64>,
 }
 
 /// Like `AuthedDevice`, but a JWT is trusted without checking that its device
-/// is still active. Only for handlers that check `is_active` themselves after
-/// shedding load, such as `/smith/home`.
+/// is still active or was not revoked since. Only for handlers that check both
+/// themselves after shedding load, such as `/smith/home`.
 #[derive(Debug)]
 pub struct UncheckedAuthedDevice(pub AuthedDevice);
 
@@ -33,10 +34,7 @@ pub struct UncheckedAuthedDevice(pub AuthedDevice);
 /// Used to mint JWTs, so a JWT cannot be renewed with itself and outlive the
 /// token it came from.
 #[derive(Debug)]
-pub struct OpaqueAuthedDevice {
-    pub device: AuthedDevice,
-    pub token: String,
-}
+pub struct OpaqueAuthedDevice(pub AuthedDevice);
 
 async fn bearer_and_state<S>(parts: &mut Parts, state: &S) -> Result<(String, State), Response>
 where
@@ -86,40 +84,37 @@ pub(crate) async fn device_by_opaque_token(
     Ok(AuthedDevice {
         id: device.id,
         serial_number: device.serial_number,
-        token_sha256: None,
+        jwt_issued_at: None,
     })
 }
 
 /// A revoked or archived device keeps a valid JWT until it expires, so a JWT
 /// only authenticates while its device is still approved, unarchived and holds
-/// the token the JWT was minted from.
+/// a token, and only if it was issued after the last revocation.
 async fn jwt_device_is_active(
     pool: &sqlx::PgPool,
     id: i32,
-    token_sha256: Option<&str>,
+    issued_at: u64,
 ) -> Result<bool, Response> {
-    sqlx::query_scalar!(
+    let device = sqlx::query!(
         r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM device
-            WHERE
-                id = $1 AND
-                token IS NOT NULL AND
-                approved AND
-                NOT archived AND
-                ($2::text IS NULL OR encode(sha256(convert_to(token, 'UTF8')), 'hex') = $2)
-        ) AS "active!"
+        SELECT revoked_at
+        FROM device
+        WHERE
+            id = $1 AND
+            token IS NOT NULL AND
+            approved AND
+            NOT archived
         "#,
-        id,
-        token_sha256
+        id
     )
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|err| {
         error!("Database error: {:?}", err);
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
-    })
+    })?;
+    Ok(device.is_some_and(|device| !issued_before_revocation(issued_at, device.revoked_at)))
 }
 
 async fn authenticate<S>(
@@ -140,16 +135,14 @@ where
             .parse::<i32>()
             .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
 
-        if check_jwt_device_active
-            && !jwt_device_is_active(&state.pg_pool, id, claims.token_sha256.as_deref()).await?
-        {
+        if check_jwt_device_active && !jwt_device_is_active(&state.pg_pool, id, claims.iat).await? {
             return Err(StatusCode::UNAUTHORIZED.into_response());
         }
 
         return Ok(AuthedDevice {
             id,
             serial_number: claims.serial,
-            token_sha256: claims.token_sha256,
+            jwt_issued_at: Some(claims.iat),
         });
     }
 
@@ -191,7 +184,8 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let (token, state) = bearer_and_state(parts, state).await?;
-        let device = device_by_opaque_token(&state.pg_pool, &token).await?;
-        Ok(OpaqueAuthedDevice { device, token })
+        device_by_opaque_token(&state.pg_pool, &token)
+            .await
+            .map(OpaqueAuthedDevice)
     }
 }

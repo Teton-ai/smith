@@ -136,7 +136,7 @@ pub async fn home(
     // settings auto-apply, target release, and release-id persistence.
     let poll_state = match load_device_poll_state(device.id, &state.pg_pool).await {
         Ok(Some(poll_state))
-            if poll_state.is_active() && poll_state.holds_token(device.token_sha256.as_deref()) =>
+            if poll_state.is_active() && poll_state.accepts_jwt_issued_at(device.jwt_issued_at) =>
         {
             poll_state
         }

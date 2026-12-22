@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT revoked_at\n        FROM device\n        WHERE\n            id = $1 AND\n            token IS NOT NULL AND\n            approved AND\n            NOT archived\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "abe28819a98924fdb9422166f45704dbaa55582cfe9c1ef801f36bbd075027fc"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT release_id, target_release_id, target_release_id_set_at,\n            target_release_eligible_at, download_slot_release_id, download_slot_at,\n            ip_address_id, settings_version, approved, archived,\n            (token IS NOT NULL) AS \"has_token!\",\n            encode(sha256(convert_to(token, 'UTF8')), 'hex') AS token_sha256,\n            NOW() AS \"now!\"\n        FROM device WHERE id = $1",
+  "query": "SELECT release_id, target_release_id, target_release_id_set_at,\n            target_release_eligible_at, download_slot_release_id, download_slot_at,\n            ip_address_id, settings_version, approved, archived,\n            (token IS NOT NULL) AS \"has_token!\", revoked_at, NOW() AS \"now!\"\n        FROM device WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -60,8 +60,8 @@
       },
       {
         "ordinal": 11,
-        "name": "token_sha256",
-        "type_info": "Text"
+        "name": "revoked_at",
+        "type_info": "Timestamptz"
       },
       {
         "ordinal": 12,
@@ -86,9 +86,9 @@
       false,
       false,
       null,
-      null,
+      true,
       null
     ]
   },
-  "hash": "f0f2117fec56ba548facf6b95d8ae52875296c9a26912900384fecb66cb5bc94"
+  "hash": "45eb45cd8eca946feecda53ed4e3c131f5b6102f39f0b241a4c528ddceead105"
 }

@@ -80,11 +80,11 @@ pub struct DeviceSessionResponse {
 )]
 pub async fn session(
     Extension(state): Extension<State>,
-    OpaqueAuthedDevice { device, token }: OpaqueAuthedDevice,
+    OpaqueAuthedDevice(device): OpaqueAuthedDevice,
 ) -> Result<Json<DeviceSessionResponse>, StatusCode> {
-    let jwt = state
+    let token = state
         .device_jwt_signer
-        .mint(device.id, &device.serial_number, &token)
+        .mint(device.id, &device.serial_number)
         .map_err(|err| {
             error!(
                 "Failed to mint device JWT for device {}: {err:?}",
@@ -94,7 +94,7 @@ pub async fn session(
         })?;
 
     Ok(Json(DeviceSessionResponse {
-        token: jwt,
+        token,
         expires_in: state.device_jwt_signer.ttl_seconds(),
         token_type: "Bearer",
     }))

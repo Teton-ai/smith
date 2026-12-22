@@ -1,12 +1,18 @@
 use anyhow::Context;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// `iat` is in whole seconds, and a JWT can be minted while the revocation is
+/// still committing. A device needs a new approval and registration to get a
+/// JWT after a revocation, which takes longer than this.
+const REVOCATION_MARGIN_SECONDS: i64 = 10;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceClaims {
@@ -16,16 +22,16 @@ pub struct DeviceClaims {
     pub iss: String,
     pub iat: u64,
     pub exp: u64,
-    /// SHA-256 (hex) of the opaque token this JWT was minted from. Revoking and
-    /// re-registering gives the device a new token, which must not revive JWTs
-    /// minted from the old one. Absent on JWTs minted before this claim
-    /// existed; those expire within the TTL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_sha256: Option<String>,
 }
 
-pub fn token_sha256(token: &str) -> String {
-    hex_encode(&Sha256::digest(token.as_bytes()))
+/// Whether a JWT was issued before its device was last revoked or archived.
+/// Approving the device again must not revive it.
+pub fn issued_before_revocation(issued_at: u64, revoked_at: Option<DateTime<Utc>>) -> bool {
+    revoked_at.is_some_and(|revoked_at| {
+        i64::try_from(issued_at).map_or(true, |issued_at| {
+            issued_at <= revoked_at.timestamp() + REVOCATION_MARGIN_SECONDS
+        })
+    })
 }
 
 /// Holds the encoding + decoding key for the device-JWT signing keypair,
@@ -81,7 +87,7 @@ impl DeviceJwtSigner {
         self.ttl_seconds
     }
 
-    pub fn mint(&self, device_id: i32, serial: &str, opaque_token: &str) -> anyhow::Result<String> {
+    pub fn mint(&self, device_id: i32, serial: &str) -> anyhow::Result<String> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock before UNIX epoch")?
@@ -93,7 +99,6 @@ impl DeviceJwtSigner {
             iss: self.issuer.clone(),
             iat: now,
             exp: now + self.ttl_seconds,
-            token_sha256: Some(token_sha256(opaque_token)),
         };
 
         let mut header = Header::new(Algorithm::EdDSA);
@@ -136,4 +141,20 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REVOCATION_MARGIN_SECONDS, issued_before_revocation};
+    use chrono::DateTime;
+
+    #[test]
+    fn only_jwts_issued_after_the_revocation_are_kept() {
+        let revoked_at = DateTime::from_timestamp(1_000, 0);
+        let first_valid = 1_000 + REVOCATION_MARGIN_SECONDS as u64 + 1;
+        assert!(!issued_before_revocation(900, None));
+        assert!(issued_before_revocation(900, revoked_at));
+        assert!(issued_before_revocation(first_valid - 1, revoked_at));
+        assert!(!issued_before_revocation(first_valid, revoked_at));
+    }
 }

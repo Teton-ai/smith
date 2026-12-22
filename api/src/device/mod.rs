@@ -1,3 +1,4 @@
+use crate::auth::device_jwt::issued_before_revocation;
 use crate::config::Config;
 use crate::slack::send_slack_notification;
 use models::release::Release;
@@ -1107,7 +1108,7 @@ pub struct DevicePollState {
     pub approved: bool,
     pub archived: bool,
     pub has_token: bool,
-    token_sha256: Option<String>,
+    revoked_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
@@ -1127,11 +1128,10 @@ impl DevicePollState {
         self.approved && !self.archived && self.has_token
     }
 
-    /// A JWT minted from an earlier token, before a revoke and re-registration,
-    /// must not authenticate again. `None` means nothing to compare: opaque-token
-    /// auth or a JWT from before the claim existed.
-    pub fn holds_token(&self, token_sha256: Option<&str>) -> bool {
-        token_sha256.is_none_or(|hash| self.token_sha256.as_deref() == Some(hash))
+    /// `None` is a device that authenticated with its opaque token, which a
+    /// revocation clears.
+    pub fn accepts_jwt_issued_at(&self, issued_at: Option<u64>) -> bool {
+        issued_at.is_none_or(|issued_at| !issued_before_revocation(issued_at, self.revoked_at))
     }
 
     pub fn ip_address_id(&self) -> Option<i64> {
@@ -1262,9 +1262,7 @@ pub async fn load_device_poll_state(
         r#"SELECT release_id, target_release_id, target_release_id_set_at,
             target_release_eligible_at, download_slot_release_id, download_slot_at,
             ip_address_id, settings_version, approved, archived,
-            (token IS NOT NULL) AS "has_token!",
-            encode(sha256(convert_to(token, 'UTF8')), 'hex') AS token_sha256,
-            NOW() AS "now!"
+            (token IS NOT NULL) AS "has_token!", revoked_at, NOW() AS "now!"
         FROM device WHERE id = $1"#,
         device_id
     )

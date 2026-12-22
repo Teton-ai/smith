@@ -2423,7 +2423,8 @@ async fn record_device_archival(
         "UPDATE device
         SET archived = true,
             approved = false,
-            token = NULL
+            token = NULL,
+            revoked_at = NOW()
         WHERE id = $1",
         device_id
     )
@@ -2966,6 +2967,7 @@ async fn record_device_revocation(
             approved_by_user_id = NULL,
             approved_at = NULL,
             token = NULL,
+            revoked_at = NOW(),
             release_id = NULL,
             target_release_id = NULL,
             target_release_eligible_at = NULL
@@ -5330,7 +5332,6 @@ mod approval_attribution {
 mod device_revocation {
     use super::{record_device_approval, record_device_archival, record_device_revocation};
     use crate::State;
-    use crate::auth::device_jwt::token_sha256;
     use crate::device::{load_device_poll_state, register_device};
     use crate::handlers::{AuthedDevice, device_by_opaque_token};
     use anyhow::Context;
@@ -5504,14 +5505,8 @@ mod device_revocation {
         let state = State::test_state(pool.clone())?;
         let revoked = insert_approved_device(&pool, "jwt-revoked", "jwt-revoked-token").await?;
         let archived = insert_approved_device(&pool, "jwt-archived", "jwt-archived-token").await?;
-        let revoked_jwt =
-            state
-                .device_jwt_signer
-                .mint(revoked, "jwt-revoked", "jwt-revoked-token")?;
-        let archived_jwt =
-            state
-                .device_jwt_signer
-                .mint(archived, "jwt-archived", "jwt-archived-token")?;
+        let revoked_jwt = state.device_jwt_signer.mint(revoked, "jwt-revoked")?;
+        let archived_jwt = state.device_jwt_signer.mint(archived, "jwt-archived")?;
         assert_eq!(jwt_status(&state, &revoked_jwt).await?, None);
         assert_eq!(jwt_status(&state, &archived_jwt).await?, None);
 
@@ -5536,7 +5531,8 @@ mod device_revocation {
         let state = State::test_state(pool.clone())?;
         let serial = "jwt-reregistered";
         let device = insert_approved_device(&pool, serial, "old-token").await?;
-        let old_jwt = state.device_jwt_signer.mint(device, serial, "old-token")?;
+        let jwt = state.device_jwt_signer.mint(device, serial)?;
+        let issued_at = state.device_jwt_signer.verify(&jwt)?.iat;
 
         let mut tx = pool.begin().await?;
         record_device_revocation(&mut tx, device, user).await?;
@@ -5550,24 +5546,25 @@ mod device_revocation {
             serial_number: serial.into(),
             wifi_mac: String::new(),
         };
-        let new_token = register_device(registration, &pool, state.config)
-            .await?
-            .token;
-        let new_jwt = state.device_jwt_signer.mint(device, serial, &new_token)?;
+        register_device(registration, &pool, state.config).await?;
 
         assert_eq!(
-            jwt_status(&state, &old_jwt).await?,
+            jwt_status(&state, &jwt).await?,
             Some(StatusCode::UNAUTHORIZED)
         );
-        assert_eq!(jwt_status(&state, &new_jwt).await?, None);
-
         // `/smith/home` makes the same check against its poll state.
         let poll_state = load_device_poll_state(device, &pool)
             .await?
             .context("device missing")?;
         assert!(poll_state.is_active());
-        assert!(!poll_state.holds_token(Some(&token_sha256("old-token"))));
-        assert!(poll_state.holds_token(Some(&token_sha256(&new_token))));
+        assert!(!poll_state.accepts_jwt_issued_at(Some(issued_at)));
+
+        // The same JWT is newer than a revocation from a minute ago.
+        sqlx::query("UPDATE device SET revoked_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
+            .bind(device)
+            .execute(&pool)
+            .await?;
+        assert_eq!(jwt_status(&state, &jwt).await?, None);
         Ok(())
     }
 }
