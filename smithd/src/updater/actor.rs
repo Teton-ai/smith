@@ -105,17 +105,22 @@ fn manifest_blob_paths(manifest: &str, blobs_dir: &Path) -> Result<HashSet<PathB
                 .splitn(3, ' ')
                 .nth(2)
                 .ok_or_else(|| anyhow::anyhow!("malformed package manifest line: {line}"))?;
-            let relative_path = Path::new(file);
-            if relative_path.as_os_str().is_empty()
-                || relative_path
-                    .components()
-                    .any(|component| !matches!(component, Component::Normal(_)))
-            {
-                anyhow::bail!("unsafe blob path in package manifest: {file}");
-            }
-            Ok(blobs_dir.join(relative_path))
+            blob_path(blobs_dir, file)
         })
         .collect()
+}
+
+fn blob_path(blobs_dir: &Path, file: &str) -> Result<PathBuf> {
+    let relative_path = Path::new(file);
+    if relative_path.as_os_str().is_empty()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        anyhow::bail!("unsafe blob path: {file}");
+    }
+
+    Ok(blobs_dir.join(relative_path))
 }
 
 async fn files_in(directory: &Path) -> Result<Vec<(PathBuf, u64)>> {
@@ -486,12 +491,21 @@ impl Actor {
             .with_context(|| "failed to fetch release packages manifest")?;
 
         let blobs = &self.blobs_dir;
+        let release_packages = release_packages
+            .iter()
+            .map(|package| {
+                blob_path(blobs, &package.file)
+                    .with_context(|| {
+                        format!("release {release_id} has an unsafe package file name")
+                    })
+                    .map(|path| (package, path))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut manifest = String::new();
         let mut all_cached = true;
 
-        for package in &release_packages {
+        for (package, blob_path) in release_packages {
             info!("Processing package: {}", package.file);
-            let blob_path = blobs.join(&package.file);
 
             match check_blob(&blob_path).await? {
                 BlobCheck::Verified => {
@@ -648,14 +662,18 @@ impl Actor {
             })
             .collect::<Result<_, _>>()?;
 
+        let packages = packages
+            .into_iter()
+            .map(|package| {
+                let path = blob_path(blobs, &package.file)?;
+                Ok((package, path))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         // check if all packages are available locally
-        for package in &packages {
+        for (package, package_file) in &packages {
             info!("Checking package: {}", package.name);
             let package_name = &package.name;
-            let package_file = &package.file;
-
-            // check if package is available locally
-            let package_file = blobs.join(package_file);
 
             if package_file.exists() {
                 info!("Package {} exists locally", package_name);
@@ -676,7 +694,7 @@ impl Actor {
         // now install packages
         let mut smith_package: Option<(String, PathBuf)> = None;
         let mut to_install: Vec<(String, PathBuf)> = Vec::new();
-        for package in packages {
+        for (package, blob_path) in packages {
             if self.should_skip_install(&package.name) {
                 continue;
             }
@@ -694,7 +712,6 @@ impl Actor {
             };
 
             if !package_installed {
-                let blob_path = blobs.join(&package.file);
                 if package.name == "smith" || package.name == "smith_amd64" {
                     smith_package = Some((package.name, blob_path));
                     continue;
@@ -1411,5 +1428,26 @@ mod tests {
         let result = manifest_blob_paths("app 1 ../../etc/passwd\n", Path::new("/packages/blobs"));
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn blob_path_rejects_unsafe_paths() {
+        for file in ["../x.deb", "/etc/x", "a/../../x", ""] {
+            assert!(blob_path(Path::new("/packages/blobs"), file).is_err());
+        }
+    }
+
+    #[test]
+    fn blob_path_accepts_a_filename() -> Result<()> {
+        assert_eq!(
+            blob_path(Path::new("/packages/blobs"), "app.deb")?,
+            Path::new("/packages/blobs").join("app.deb")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_rejects_absolute_blob_paths() {
+        assert!(manifest_blob_paths("app 1 /etc/x\n", Path::new("/packages/blobs")).is_err());
     }
 }
