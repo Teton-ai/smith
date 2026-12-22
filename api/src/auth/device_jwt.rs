@@ -26,10 +26,10 @@ pub struct DeviceClaims {
 
 /// Whether a JWT was issued before its device was last revoked or archived.
 /// Approving the device again must not revive it.
-pub fn issued_before_revocation(issued_at: u64, revoked_at: Option<DateTime<Utc>>) -> bool {
-    revoked_at.is_some_and(|revoked_at| {
+pub fn is_jwt_invalidated(issued_at: u64, jwts_invalidated_at: Option<DateTime<Utc>>) -> bool {
+    jwts_invalidated_at.is_some_and(|jwts_invalidated_at| {
         i64::try_from(issued_at).map_or(true, |issued_at| {
-            issued_at <= revoked_at.timestamp() + REVOCATION_MARGIN_SECONDS
+            issued_at <= jwts_invalidated_at.timestamp() + REVOCATION_MARGIN_SECONDS
         })
     })
 }
@@ -145,16 +145,16 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{REVOCATION_MARGIN_SECONDS, issued_before_revocation};
+    use super::{REVOCATION_MARGIN_SECONDS, is_jwt_invalidated};
     use chrono::DateTime;
 
     #[test]
     fn only_jwts_issued_after_the_revocation_are_kept() {
-        let revoked_at = DateTime::from_timestamp(1_000, 0);
+        let jwts_invalidated_at = DateTime::from_timestamp(1_000, 0);
         let first_valid = 1_000 + REVOCATION_MARGIN_SECONDS as u64 + 1;
-        assert!(!issued_before_revocation(900, None));
-        assert!(issued_before_revocation(900, revoked_at));
-        assert!(issued_before_revocation(first_valid - 1, revoked_at));
-        assert!(!issued_before_revocation(first_valid, revoked_at));
+        assert!(!is_jwt_invalidated(900, None));
+        assert!(is_jwt_invalidated(900, jwts_invalidated_at));
+        assert!(is_jwt_invalidated(first_valid - 1, jwts_invalidated_at));
+        assert!(!is_jwt_invalidated(first_valid, jwts_invalidated_at));
     }
 }

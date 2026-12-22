@@ -2424,7 +2424,7 @@ async fn record_device_archival(
         SET archived = true,
             approved = false,
             token = NULL,
-            revoked_at = NOW()
+            jwts_invalidated_at = NOW()
         WHERE id = $1",
         device_id
     )
@@ -2967,7 +2967,7 @@ async fn record_device_revocation(
             approved_by_user_id = NULL,
             approved_at = NULL,
             token = NULL,
-            revoked_at = NOW(),
+            jwts_invalidated_at = NOW(),
             release_id = NULL,
             target_release_id = NULL,
             target_release_eligible_at = NULL
@@ -5477,10 +5477,12 @@ mod device_revocation {
         record_device_archival(&mut tx, archived, user).await?;
         record_device_revocation(&mut tx, expired, user).await?;
         tx.commit().await?;
-        sqlx::query("UPDATE device SET revoked_at = NOW() - INTERVAL '2 hours' WHERE id = $1")
-            .bind(expired)
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "UPDATE device SET jwts_invalidated_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+        )
+        .bind(expired)
+        .execute(&pool)
+        .await?;
         // Re-approval must not drop the entry: JWTs from before it still exist.
         let mut tx = pool.begin().await?;
         record_device_approval(&mut tx, revoked, user).await?;
@@ -5595,10 +5597,12 @@ mod device_revocation {
         assert!(!poll_state.accepts_jwt_issued_at(Some(issued_at)));
 
         // The same JWT is newer than a revocation from a minute ago.
-        sqlx::query("UPDATE device SET revoked_at = NOW() - INTERVAL '1 minute' WHERE id = $1")
-            .bind(device)
-            .execute(&pool)
-            .await?;
+        sqlx::query(
+            "UPDATE device SET jwts_invalidated_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(device)
+        .execute(&pool)
+        .await?;
         assert_eq!(jwt_status(&state, &jwt).await?, None);
         Ok(())
     }

@@ -150,9 +150,9 @@ pub(crate) async fn recent_revocations(
     sqlx::query_as!(
         DeviceRevocation,
         r#"
-        SELECT id AS device_id, revoked_at AS "revoked_at!"
+        SELECT id AS device_id, jwts_invalidated_at AS "revoked_at!"
         FROM device
-        WHERE revoked_at > NOW() - make_interval(secs => $1)
+        WHERE jwts_invalidated_at > NOW() - make_interval(secs => $1)
         "#,
         window_seconds as f64
     )

@@ -1,7 +1,7 @@
 pub mod packages;
 
 use crate::State;
-use crate::auth::device_jwt::issued_before_revocation;
+use crate::auth::device_jwt::is_jwt_invalidated;
 use axum::{
     async_trait,
     extract::{Extension, FromRequestParts},
@@ -98,7 +98,7 @@ async fn jwt_device_is_active(
 ) -> Result<bool, Response> {
     let device = sqlx::query!(
         r#"
-        SELECT revoked_at
+        SELECT jwts_invalidated_at
         FROM device
         WHERE
             id = $1 AND
@@ -114,7 +114,7 @@ async fn jwt_device_is_active(
         error!("Database error: {:?}", err);
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     })?;
-    Ok(device.is_some_and(|device| !issued_before_revocation(issued_at, device.revoked_at)))
+    Ok(device.is_some_and(|device| !is_jwt_invalidated(issued_at, device.jwts_invalidated_at)))
 }
 
 async fn authenticate<S>(

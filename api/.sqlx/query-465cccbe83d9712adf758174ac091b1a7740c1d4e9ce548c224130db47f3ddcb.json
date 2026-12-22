@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id AS device_id, revoked_at AS \"revoked_at!\"\n        FROM device\n        WHERE revoked_at > NOW() - make_interval(secs => $1)\n        ",
+  "query": "\n        SELECT id AS device_id, jwts_invalidated_at AS \"revoked_at!\"\n        FROM device\n        WHERE jwts_invalidated_at > NOW() - make_interval(secs => $1)\n        ",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       true
     ]
   },
-  "hash": "3907d9ce4f004915e055f3db417afef7678afa5dc930375a0c6f0dbcc3484e41"
+  "hash": "465cccbe83d9712adf758174ac091b1a7740c1d4e9ce548c224130db47f3ddcb"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT release_id, target_release_id, target_release_id_set_at,\n            target_release_eligible_at, download_slot_release_id, download_slot_at,\n            ip_address_id, settings_version, approved, archived,\n            (token IS NOT NULL) AS \"has_token!\", revoked_at, NOW() AS \"now!\"\n        FROM device WHERE id = $1",
+  "query": "SELECT release_id, target_release_id, target_release_id_set_at,\n            target_release_eligible_at, download_slot_release_id, download_slot_at,\n            ip_address_id, settings_version, approved, archived,\n            (token IS NOT NULL) AS \"has_token!\", jwts_invalidated_at, NOW() AS \"now!\"\n        FROM device WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 11,
-        "name": "revoked_at",
+        "name": "jwts_invalidated_at",
         "type_info": "Timestamptz"
       },
       {
@@ -90,5 +90,5 @@
       null
     ]
   },
-  "hash": "45eb45cd8eca946feecda53ed4e3c131f5b6102f39f0b241a4c528ddceead105"
+  "hash": "dc0b408d5d027b82491fd26e27648d19a2c7c436b7d7de54724b09e4a0648f40"
 }

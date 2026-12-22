@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE device\n        SET archived = true,\n            approved = false,\n            token = NULL,\n            jwts_invalidated_at = NOW()\n        WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07ca9c7393a5ce75d6cfd83d290338665bd9b8ba8130a1266da3f6e2663abd67"
+}
