@@ -678,6 +678,7 @@ pub async fn confirm_full_rollout(
                 SELECT id FROM release WHERE distribution_id = $1
              )
              AND device.follow_latest
+             AND NOT device.archived
              AND NOT EXISTS (
                 SELECT 1 FROM deployment_devices dd
                 JOIN deployment dep ON dep.id = dd.deployment_id
@@ -1752,6 +1753,12 @@ pub(crate) mod tests {
         let [canary, follower_a, follower_b] = devices[..] else {
             anyhow::bail!("expected 3 devices, got {}", devices.len());
         };
+        // Archived devices never check in, so they must not join a wave.
+        let archived = insert_devices(&pool, 1, Some(base)).await?;
+        sqlx::query("UPDATE device SET archived = true WHERE id = ANY($1)")
+            .bind(&archived)
+            .execute(&pool)
+            .await?;
         sqlx::query(
             "UPDATE device
              SET target_release_id = release_id,
