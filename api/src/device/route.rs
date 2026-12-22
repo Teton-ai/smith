@@ -2424,7 +2424,7 @@ async fn record_device_archival(
         SET archived = true,
             approved = false,
             token = NULL,
-            jwts_invalidated_at = NOW()
+            jwts_invalidated_at = clock_timestamp()
         WHERE id = $1",
         device_id
     )
@@ -2967,7 +2967,7 @@ async fn record_device_revocation(
             approved_by_user_id = NULL,
             approved_at = NULL,
             token = NULL,
-            jwts_invalidated_at = NOW(),
+            jwts_invalidated_at = clock_timestamp(),
             release_id = NULL,
             target_release_id = NULL,
             target_release_eligible_at = NULL
