@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT id, jwts_invalidated_at AS \"jwts_invalidated_at!\"\n        FROM device\n        WHERE jwts_invalidated_at > NOW() - make_interval(secs => $1)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 1,
+        "name": "jwts_invalidated_at!",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "e90f09787b0e241106ddeea70729223b364ea5a905cc85f620732919fef1f6a0"
+}

@@ -1,3 +1,4 @@
+use crate::auth::device_jwt::is_jwt_invalidated;
 use crate::config::Config;
 use crate::slack::send_slack_notification;
 use models::release::Release;
@@ -1107,6 +1108,7 @@ pub struct DevicePollState {
     pub approved: bool,
     pub archived: bool,
     pub has_token: bool,
+    jwts_invalidated_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 }
 
@@ -1124,6 +1126,12 @@ impl DevicePollState {
 
     pub fn is_active(&self) -> bool {
         self.approved && !self.archived && self.has_token
+    }
+
+    /// `None` is a device that authenticated with its opaque token, which a
+    /// revocation clears.
+    pub fn accepts_jwt_issued_at(&self, issued_at: Option<u64>) -> bool {
+        issued_at.is_none_or(|issued_at| !is_jwt_invalidated(issued_at, self.jwts_invalidated_at))
     }
 
     pub fn ip_address_id(&self) -> Option<i64> {
@@ -1254,7 +1262,7 @@ pub async fn load_device_poll_state(
         r#"SELECT release_id, target_release_id, target_release_id_set_at,
             target_release_eligible_at, download_slot_release_id, download_slot_at,
             ip_address_id, settings_version, approved, archived,
-            (token IS NOT NULL) AS "has_token!", NOW() AS "now!"
+            (token IS NOT NULL) AS "has_token!", jwts_invalidated_at, NOW() AS "now!"
         FROM device WHERE id = $1"#,
         device_id
     )
