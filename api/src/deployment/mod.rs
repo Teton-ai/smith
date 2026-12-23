@@ -158,6 +158,9 @@ pub struct StaggerOutcome {
     pub retargeted: u64,
     /// Minutes until the last bucket opens.
     pub window_minutes: i32,
+    /// Devices that have to move, paired by index with their 1-based wave.
+    pub moved_ids: Vec<i32>,
+    pub waves: Vec<i32>,
 }
 
 /// Points `device_ids` at `release_id`, letting each device move only once its
@@ -199,8 +202,12 @@ pub async fn stagger_retarget(
     let ranked_ids = spread_by_network(devices.iter().map(|d| (d.id, d.ip_address_id)), |rank| {
         bucket_for_rank(rank, device_count)
     });
-    let offset_minutes: Vec<i32> = (0..device_count)
-        .map(|rank| bucket_for_rank(rank, device_count) as i32 * STAGGER_INTERVAL_MINUTES)
+    let waves: Vec<i32> = (0..device_count)
+        .map(|rank| bucket_for_rank(rank, device_count) as i32 + 1)
+        .collect();
+    let offset_minutes: Vec<i32> = waves
+        .iter()
+        .map(|wave| (wave - 1) * STAGGER_INTERVAL_MINUTES)
         .collect();
 
     // Eligibility uses the database clock, the same one the poll compares it to.
@@ -222,7 +229,26 @@ pub async fn stagger_retarget(
     Ok(StaggerOutcome {
         retargeted: already_on_release + staggered,
         window_minutes: stagger_window_minutes(device_count),
+        moved_ids: ranked_ids,
+        waves,
     })
+}
+
+/// Where a device stands in its deployment, from the `deployment_device_state` view.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, ToSchema, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub enum DeploymentDeviceState {
+    /// Reached the release during this deployment, even if it moved on since.
+    Updated,
+    /// Retargeted to another release or archived before reaching this one.
+    Superseded,
+    /// Its wave hasn't opened yet.
+    Scheduled,
+    /// Allowed to move, but hasn't been seen for 3 minutes.
+    Offline,
+    /// Allowed to move and online, but not on the release yet.
+    Updating,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
@@ -233,6 +259,8 @@ pub struct DeploymentDeviceWithStatus {
     pub target_release_id: Option<i32>,
     pub last_ping: Option<chrono::DateTime<chrono::Utc>>,
     pub added_at: chrono::DateTime<chrono::Utc>,
+    /// The same state the wave summary counts.
+    pub state: DeploymentDeviceState,
     #[schema(value_type = HashMap<String, String>)]
     pub labels: SqlxJson<HashMap<String, String>>,
 }
@@ -329,6 +357,14 @@ pub async fn new_deployment(
 
     sqlx::query!(
         "DELETE FROM deployment_devices WHERE deployment_id = $1",
+        deployment.id
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    // The waves of an earlier rollout of this release no longer apply.
+    sqlx::query!(
+        "DELETE FROM deployment_rollout_devices WHERE deployment_id = $1",
         deployment.id
     )
     .execute(&mut *tx)
@@ -642,6 +678,7 @@ pub async fn confirm_full_rollout(
                 SELECT id FROM release WHERE distribution_id = $1
              )
              AND device.follow_latest
+             AND NOT device.archived
              AND NOT EXISTS (
                 SELECT 1 FROM deployment_devices dd
                 JOIN deployment dep ON dep.id = dd.deployment_id
@@ -659,9 +696,30 @@ pub async fn confirm_full_rollout(
     .fetch_all(&mut *tx)
     .await?;
 
-    let device_count = stagger_retarget(&mut tx, release_id, &follower_ids)
-        .await?
-        .retargeted;
+    let outcome = stagger_retarget(&mut tx, release_id, &follower_ids).await?;
+    let device_count = outcome.retargeted;
+
+    // Followers already on the release download nothing, so they join the
+    // first wave as updated. Canaries stay in wave 0 only.
+    sqlx::query!(
+        "INSERT INTO deployment_rollout_devices
+            (deployment_id, device_id, wave, opens_at, already_updated)
+         SELECT $1, d.id, COALESCE(u.wave, 1),
+                COALESCE(d.target_release_eligible_at, NOW()), u.id IS NULL
+         FROM device d
+         LEFT JOIN UNNEST($2::int[], $3::int[]) AS u(id, wave) ON u.id = d.id
+         WHERE d.id = ANY($4)
+           AND NOT EXISTS (
+               SELECT 1 FROM deployment_devices dd
+               WHERE dd.deployment_id = $1 AND dd.device_id = d.id
+           )",
+        deployment.id,
+        &outcome.moved_ids,
+        &outcome.waves,
+        &follower_ids
+    )
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query!(
         "UPDATE distribution SET latest_release_id = $1 WHERE id = $2",
@@ -872,21 +930,21 @@ pub struct FinishNowResult {
 }
 
 /// Opens every remaining bucket of the release at once.
-pub async fn release_waiting_devices<'e, E>(release_id: i32, executor: E) -> sqlx::Result<u64>
+pub async fn release_waiting_devices<'e, E>(release_id: i32, executor: E) -> sqlx::Result<Vec<i32>>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    Ok(sqlx::query!(
+    sqlx::query_scalar!(
         "UPDATE device SET target_release_eligible_at = NOW()
          WHERE target_release_id = $1
          AND target_release_eligible_at > NOW()
          AND release_id IS DISTINCT FROM target_release_id
-         AND archived = false",
+         AND archived = false
+         RETURNING id",
         release_id
     )
-    .execute(executor)
-    .await?
-    .rows_affected())
+    .fetch_all(executor)
+    .await
 }
 
 pub async fn finish_now(
@@ -910,7 +968,20 @@ pub async fn finish_now(
             "Cannot finish the rollout of a yanked release",
         ));
     }
-    let devices_released = release_waiting_devices(release_id, &mut *tx).await?;
+    let released = release_waiting_devices(release_id, &mut *tx).await?;
+    // Only the devices just released open early, so a wave stays scheduled
+    // while any of its devices still waits.
+    sqlx::query!(
+        "UPDATE deployment_rollout_devices SET opens_at = NOW()
+         WHERE opens_at > NOW()
+           AND device_id = ANY($2)
+           AND deployment_id IN (SELECT id FROM deployment WHERE release_id = $1)",
+        release_id,
+        &released
+    )
+    .execute(&mut *tx)
+    .await?;
+    let devices_released = released.len();
     tx.commit().await?;
 
     if devices_released > 0
@@ -1015,8 +1086,71 @@ where
     .await
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
+pub struct DeploymentWave {
+    /// 0 is the canary; staggered rollout waves start at 1.
+    pub wave: i32,
+    pub opens_at: DateTime<Utc>,
+    pub total: i64,
+    pub updated: i64,
+    pub scheduled: i64,
+    pub updating: i64,
+    pub offline: i64,
+    pub superseded: i64,
+    /// Devices currently on the release whose watchdog services are failing.
+    pub unhealthy: i64,
+}
+
+/// Wave-by-wave progress of a release's deployment.
+pub async fn get_deployment_waves(
+    release_id: i32,
+    pg_pool: &PgPool,
+) -> sqlx::Result<Vec<DeploymentWave>> {
+    sqlx::query_as!(
+        DeploymentWave,
+        r#"WITH states AS (
+            SELECT
+                ds.wave,
+                ds.opens_at,
+                ds.state,
+                dev.release_id = dep.release_id AND EXISTS (
+                    SELECT 1 FROM release_services rs
+                    WHERE rs.release_id = dep.release_id
+                      AND rs.watchdog_sec IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM device_service_status dss
+                          WHERE dss.device_id = dev.id
+                            AND dss.release_service_id = rs.id
+                            AND dss.active_state = 'active'
+                      )
+                ) AS unhealthy
+            FROM deployment dep
+            JOIN deployment_device_state ds ON ds.deployment_id = dep.id
+            JOIN device dev ON dev.id = ds.device_id
+            WHERE dep.release_id = $1
+        )
+        SELECT
+            wave AS "wave!",
+            MIN(opens_at) AS "opens_at!",
+            COUNT(*) AS "total!",
+            COUNT(*) FILTER (WHERE state = 'updated') AS "updated!",
+            COUNT(*) FILTER (WHERE state = 'scheduled') AS "scheduled!",
+            COUNT(*) FILTER (WHERE state = 'updating') AS "updating!",
+            COUNT(*) FILTER (WHERE state = 'offline') AS "offline!",
+            COUNT(*) FILTER (WHERE state = 'superseded') AS "superseded!",
+            COUNT(*) FILTER (WHERE unhealthy) AS "unhealthy!"
+        FROM states
+        GROUP BY wave
+        ORDER BY wave"#,
+        release_id
+    )
+    .fetch_all(pg_pool)
+    .await
+}
+
 pub async fn get_devices_in_deployment(
     release_id: i32,
+    wave: i32,
     pg_pool: &PgPool,
 ) -> anyhow::Result<Vec<DeploymentDeviceWithStatus>> {
     let deployment = sqlx::query!(
@@ -1039,17 +1173,20 @@ pub async fn get_devices_in_deployment(
                 d.release_id,
                 d.target_release_id,
                 d.last_ping,
-                dd.created_at AS added_at,
+                ds.added_at AS "added_at!",
+                ds.state AS "state!: DeploymentDeviceState",
                 COALESCE(JSONB_OBJECT_AGG(l.name, dl.value) FILTER (WHERE l.name IS NOT NULL), '{}') as "labels!: SqlxJson<HashMap<String, String>>"
-            FROM deployment_devices dd
-            JOIN device d ON dd.device_id = d.id
+            FROM deployment_device_state ds
+            JOIN device d ON ds.device_id = d.id
             LEFT JOIN device_label dl ON dl.device_id = d.id
             LEFT JOIN label l ON l.id = dl.label_id
-            WHERE dd.deployment_id = $1
-            GROUP BY d.id, d.serial_number, d.release_id, d.target_release_id, d.last_ping, dd.created_at
-            ORDER BY dd.created_at ASC
+            WHERE ds.deployment_id = $1 AND ds.wave = $2
+            GROUP BY d.id, d.serial_number, d.release_id, d.target_release_id, d.last_ping,
+                ds.added_at, ds.state
+            ORDER BY ds.added_at ASC, d.id ASC
             "#,
-        deployment.id
+        deployment.id,
+        wave
     )
     .fetch_all(pg_pool)
     .await?;
@@ -1070,6 +1207,7 @@ pub struct DeviceServiceHealth {
 
 pub async fn get_deployment_service_health(
     release_id: i32,
+    wave: i32,
     pg_pool: &PgPool,
 ) -> anyhow::Result<Vec<DeviceServiceHealth>> {
     let deployment = sqlx::query!(
@@ -1094,17 +1232,19 @@ pub async fn get_deployment_service_health(
             dss.active_state,
             dss.n_restarts,
             dss.checked_at
-        FROM deployment_devices dd
-        JOIN device d ON dd.device_id = d.id
+        FROM deployment_device_state ds
+        JOIN device d ON ds.device_id = d.id
         JOIN device_service_status dss ON dss.device_id = d.id
         JOIN release_services rs ON rs.id = dss.release_service_id
-        WHERE dd.deployment_id = $1
+        WHERE ds.deployment_id = $1
+          AND ds.wave = $3
           AND rs.release_id = $2
           AND rs.watchdog_sec IS NOT NULL
         ORDER BY d.serial_number, rs.service_name
         "#,
         deployment.id,
-        release_id
+        release_id,
+        wave
     )
     .fetch_all(pg_pool)
     .await?;
@@ -1458,7 +1598,7 @@ pub(crate) mod tests {
         assert!(progress.expected_end_at.is_some());
 
         let released = release_waiting_devices(target, &pool).await?;
-        assert_eq!(i64::try_from(released)?, progress.scheduled);
+        assert_eq!(i64::try_from(released.len())?, progress.scheduled);
 
         let after = rollout_progress(target, &pool).await?;
         assert_eq!(after.scheduled, 0);
@@ -1552,6 +1692,201 @@ pub(crate) mod tests {
         assert_eq!(target(newer_canary).await?, Some(newer));
         assert_eq!(target(moved_canary).await?, Some(older));
         assert_eq!(target(follower).await?, Some(older));
+        Ok(())
+    }
+
+    fn api_error(err: ApiError) -> anyhow::Error {
+        anyhow::anyhow!("{err:?}")
+    }
+
+    fn wave(waves: &[DeploymentWave], number: i32) -> anyhow::Result<&DeploymentWave> {
+        waves
+            .iter()
+            .find(|w| w.wave == number)
+            .ok_or_else(|| anyhow::anyhow!("wave {number} missing"))
+    }
+
+    /// Every wave's counts must match the states its device list reports.
+    async fn assert_waves_match_device_lists(release_id: i32, pool: &PgPool) -> anyhow::Result<()> {
+        for wave in get_deployment_waves(release_id, pool).await? {
+            let devices = get_devices_in_deployment(release_id, wave.wave, pool).await?;
+            let count = |state| devices.iter().filter(|d| d.state == state).count() as i64;
+            assert_eq!(
+                [
+                    wave.total,
+                    wave.updated,
+                    wave.superseded,
+                    wave.scheduled,
+                    wave.offline,
+                    wave.updating
+                ],
+                [
+                    devices.len() as i64,
+                    count(DeploymentDeviceState::Updated),
+                    count(DeploymentDeviceState::Superseded),
+                    count(DeploymentDeviceState::Scheduled),
+                    count(DeploymentDeviceState::Offline),
+                    count(DeploymentDeviceState::Updating),
+                ],
+                "wave {} summary and device list disagree",
+                wave.wave
+            );
+        }
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs disposable Postgres; run with --test-threads=1"]
+    async fn deployment_waves_track_canaries_staggered_waves_and_outcomes(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let state = crate::State::test_state(pool.clone())?;
+        let config = state.config;
+        let [base, target, later] = insert_releases(&pool).await?;
+        sqlx::query("UPDATE release SET draft = false WHERE id = ANY($1)")
+            .bind(&[base, target, later][..])
+            .execute(&pool)
+            .await?;
+
+        // Only the canary is online, so it alone is picked for wave 0.
+        let devices = insert_devices(&pool, 3, Some(base)).await?;
+        let [canary, follower_a, follower_b] = devices[..] else {
+            anyhow::bail!("expected 3 devices, got {}", devices.len());
+        };
+        // Archived devices never check in, so they must not join a wave.
+        let archived = insert_devices(&pool, 1, Some(base)).await?;
+        sqlx::query("UPDATE device SET archived = true WHERE id = ANY($1)")
+            .bind(&archived)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "UPDATE device
+             SET target_release_id = release_id,
+                 follow_latest = true,
+                 last_ping = CASE WHEN id = $1 THEN NOW() ELSE NOW() - INTERVAL '10 minutes' END",
+        )
+        .bind(canary)
+        .execute(&pool)
+        .await?;
+
+        new_deployment(target, None, &pool, config, None)
+            .await
+            .map_err(api_error)?;
+        let waves = get_deployment_waves(target, &pool).await?;
+        assert_eq!(waves.len(), 1);
+        assert_eq!(wave(&waves, 0)?.updating, 1);
+
+        crate::device::save_release_id(canary, Some(target), &pool).await?;
+        assert_eq!(
+            wave(&get_deployment_waves(target, &pool).await?, 0)?.updated,
+            1
+        );
+
+        // Two followers to move: one per wave, and the canary stays in wave 0.
+        confirm_full_rollout(target, &pool, config, None)
+            .await
+            .map_err(api_error)?;
+        let ids = async |wave| -> anyhow::Result<Vec<i32>> {
+            Ok(get_devices_in_deployment(target, wave, &pool)
+                .await?
+                .iter()
+                .map(|d| d.device_id)
+                .collect())
+        };
+        assert_eq!(ids(0).await?, vec![canary]);
+        let mut followers = [ids(1).await?, ids(2).await?].concat();
+        followers.sort_unstable();
+        assert_eq!(followers, vec![follower_a, follower_b]);
+
+        let waves = get_deployment_waves(target, &pool).await?;
+        assert_eq!(waves.len(), 3);
+        assert_eq!(wave(&waves, 1)?.offline, 1);
+        assert_eq!(wave(&waves, 2)?.scheduled, 1);
+        assert_waves_match_device_lists(target, &pool).await?;
+
+        // Finish now opens the scheduled wave, not just its devices.
+        finish_now(target, &pool, config, None)
+            .await
+            .map_err(api_error)?;
+        let waves = get_deployment_waves(target, &pool).await?;
+        assert_eq!(wave(&waves, 2)?.scheduled, 0);
+        let db_now: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&pool).await?;
+        assert!(wave(&waves, 2)?.opens_at <= db_now);
+
+        // Retargeted before reaching the release: superseded. Moving on after
+        // reaching it: still updated.
+        sqlx::query("UPDATE device SET target_release_id = $1 WHERE id = $2")
+            .bind(later)
+            .bind(follower_a)
+            .execute(&pool)
+            .await?;
+        crate::device::save_release_id(canary, Some(later), &pool).await?;
+        crate::device::save_release_id(follower_b, Some(target), &pool).await?;
+        let waves = get_deployment_waves(target, &pool).await?;
+        assert_eq!(wave(&waves, 0)?.updated, 1);
+        let followers = waves.iter().filter(|w| w.wave > 0);
+        let updated: i64 = followers.clone().map(|w| w.updated).sum();
+        let superseded: i64 = followers.map(|w| w.superseded).sum();
+        assert_eq!((updated, superseded), (1, 1));
+        assert_waves_match_device_lists(target, &pool).await?;
+
+        // A redeploy drops the old waves; a follower already on the release
+        // joins wave 1 as updated.
+        sqlx::query("UPDATE device SET target_release_id = release_id WHERE id = $1")
+            .bind(canary)
+            .execute(&pool)
+            .await?;
+        new_deployment(target, None, &pool, config, None)
+            .await
+            .map_err(api_error)?;
+        assert_eq!(get_deployment_waves(target, &pool).await?.len(), 1);
+        crate::device::save_release_id(canary, Some(target), &pool).await?;
+        confirm_full_rollout(target, &pool, config, None)
+            .await
+            .map_err(api_error)?;
+        let waves = get_deployment_waves(target, &pool).await?;
+        assert_eq!(waves.len(), 2);
+        let (canaries, first) = (wave(&waves, 0)?, wave(&waves, 1)?);
+        assert_eq!((canaries.total, canaries.updated), (1, 1));
+        assert_eq!((first.total, first.updated), (2, 1));
+
+        let service_id: i32 = sqlx::query_scalar(
+            "INSERT INTO release_services (release_id, service_name, watchdog_sec)
+             VALUES ($1, 'watchdog.service', 30) RETURNING id",
+        )
+        .bind(target)
+        .fetch_one(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO device_service_status (device_id, release_service_id, active_state)
+             VALUES ($1, $3, 'active'), ($2, $3, 'failed')",
+        )
+        .bind(canary)
+        .bind(follower_b)
+        .bind(service_id)
+        .execute(&pool)
+        .await?;
+        let health_of = async |wave| -> anyhow::Result<Vec<i32>> {
+            Ok(get_deployment_service_health(target, wave, &pool)
+                .await?
+                .iter()
+                .map(|check| check.device_id)
+                .collect())
+        };
+        assert_eq!(health_of(0).await?, vec![canary]);
+        assert_eq!(health_of(1).await?, vec![follower_b]);
+        assert_eq!(
+            wave(&get_deployment_waves(target, &pool).await?, 1)?.unhealthy,
+            1
+        );
+
+        // Already updated at confirm, so moving on keeps it updated.
+        crate::device::save_release_id(follower_b, Some(later), &pool).await?;
+        assert_eq!(
+            wave(&get_deployment_waves(target, &pool).await?, 1)?.updated,
+            1
+        );
+        assert_waves_match_device_lists(target, &pool).await?;
         Ok(())
     }
 }
