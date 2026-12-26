@@ -1,10 +1,11 @@
 use crate::State;
+use crate::config::VictoriaMetricsClient;
 use crate::device::as_device_id;
 use crate::handlers::AuthedDevice;
 use crate::modem::{clear_modem, save_modem};
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Path, Query, Request};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
@@ -19,6 +20,24 @@ const MAX_TELEMETRY_BYTES: usize = 8 * 1024 * 1024;
 /// A healthy write takes about 10 ms. Past this VictoriaMetrics is queueing
 /// inserts (up to a minute), and the device should not wait on it.
 const FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `extra_label` overrides any `serial_number` the payload sets, so a device
+/// can only write series under its own serial.
+fn forward_request(
+    client_config: &VictoriaMetricsClient,
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    serial_number: &str,
+) -> reqwest::RequestBuilder {
+    client_config
+        .client
+        .request(method, &client_config.url)
+        .query(&[("extra_label", format!("serial_number={serial_number}"))])
+        .headers(headers)
+        .timeout(FORWARD_TIMEOUT)
+        .body(body)
+}
 
 #[utoipa::path(
     post,
@@ -73,15 +92,16 @@ pub async fn victoria(
     };
 
     // Best-effort: keep the single-instance target off the device's critical path.
-    let forwarded = client_config
-        .client
-        .request(parts.method, &client_config.url)
-        .headers(parts.headers)
-        .timeout(FORWARD_TIMEOUT)
-        .body(body_bytes)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status);
+    let forwarded = forward_request(
+        client_config,
+        parts.method,
+        parts.headers,
+        body_bytes,
+        &device.serial_number,
+    )
+    .send()
+    .await
+    .and_then(reqwest::Response::error_for_status);
 
     if let Err(err) = forwarded {
         error!(
@@ -415,6 +435,64 @@ pub async fn get_telemetry_for_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_forces_the_device_serial_label() {
+        let client_config = VictoriaMetricsClient {
+            client: reqwest::Client::new(),
+            url: "https://vm.example/api/v1/import/prometheus".to_owned(),
+        };
+        let body = Bytes::from_static(b"up{serial_number=\"ALICE123\"} 1\n");
+        let request = forward_request(
+            &client_config,
+            Method::POST,
+            HeaderMap::new(),
+            body.clone(),
+            "MALLORY1",
+        )
+        .build()
+        .expect("forward request should build");
+
+        let extra_labels: Vec<_> = request
+            .url()
+            .query_pairs()
+            .filter(|(key, _)| key == "extra_label")
+            .map(|(_, value)| value.into_owned())
+            .collect();
+        assert_eq!(extra_labels, vec!["serial_number=MALLORY1".to_owned()]);
+        assert_eq!(
+            request.body().and_then(reqwest::Body::as_bytes),
+            Some(body.as_ref())
+        );
+    }
+
+    #[test]
+    fn forward_keeps_existing_query_and_encodes_the_serial() {
+        let client_config = VictoriaMetricsClient {
+            client: reqwest::Client::new(),
+            url: "https://vm.example/api/v1/import/prometheus?extra_label=env=prod".to_owned(),
+        };
+        let request = forward_request(
+            &client_config,
+            Method::POST,
+            HeaderMap::new(),
+            Bytes::new(),
+            "a&b=c",
+        )
+        .build()
+        .expect("forward request should build");
+
+        let query_pairs: Vec<_> = request
+            .url()
+            .query_pairs()
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        assert!(query_pairs.contains(&("extra_label".to_owned(), "env=prod".to_owned())));
+        assert!(
+            query_pairs.contains(&("extra_label".to_owned(), "serial_number=a&b=c".to_owned()))
+        );
+        assert_eq!(query_pairs.len(), 2);
+    }
 
     #[test]
     fn rejects_serials_that_could_escape_a_label_matcher() {
