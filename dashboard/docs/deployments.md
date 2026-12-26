@@ -133,6 +133,7 @@ A device is eligible for *automatic* canary selection when it is:
 - **Up-to-date** — currently running its target release (not mid-update).
 - **In the same distribution** — belongs to the distribution the release targets.
 - **Following latest** — `follow_latest` is true.
+- **Speed-tested** — it has a network speed test score. Devices that have never run a speed test are left out of the canary but still update during the full rollout.
 
 Release-candidate selection by device ID or label ignores `follow_latest`, so pinned test devices can receive candidates. Selected devices must still be online, up-to-date, and in the release’s distribution.
 
