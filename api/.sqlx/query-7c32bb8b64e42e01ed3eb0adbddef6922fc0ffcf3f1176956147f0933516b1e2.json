@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE device SET target_release_eligible_at = NOW()\n         WHERE target_release_id = $1\n         AND target_release_eligible_at > NOW()\n         AND release_id IS DISTINCT FROM target_release_id\n         AND archived = false\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7c32bb8b64e42e01ed3eb0adbddef6922fc0ffcf3f1176956147f0933516b1e2"
+}
