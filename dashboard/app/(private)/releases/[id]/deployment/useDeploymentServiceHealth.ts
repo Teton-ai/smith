@@ -11,17 +11,23 @@ export interface DeviceServiceHealth {
 	checked_at: string;
 }
 
-export const useDeploymentServiceHealth = (releaseId: number) => {
+/** Service health of one wave's devices; wave 0 (the canaries) by default. */
+export const useDeploymentServiceHealth = (
+	releaseId: number,
+	wave = 0,
+	enabled = true,
+) => {
 	const fetcher = useClientMutator<DeviceServiceHealth[]>();
 
 	return useQuery({
-		queryKey: ["deploymentServiceHealth", releaseId],
+		queryKey: ["deploymentServiceHealth", releaseId, wave],
 		queryFn: () =>
 			fetcher({
 				url: `/releases/${releaseId}/deployment/service-health`,
 				method: "GET",
+				params: { wave },
 			}),
-		enabled: !!releaseId,
+		enabled: !!releaseId && enabled,
 		refetchInterval: 5000,
 	});
 };

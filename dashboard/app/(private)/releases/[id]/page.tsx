@@ -160,7 +160,7 @@ const ReleaseDetailPage = () => {
 
 	const { data: existingDeployment } = useApiGetReleaseDeployment(releaseId, {
 		query: {
-			enabled: !!releaseId && !!release && !release.draft && !release.yanked,
+			enabled: !!releaseId && !!release && !release.draft,
 			retry: false,
 		},
 	});
@@ -730,16 +730,17 @@ const ReleaseDetailPage = () => {
 										Yanked
 									</Badge>
 								)}
-								{existingDeployment?.status === "InProgress" && (
-									<Badge
-										variant="blue"
-										pill
-										className="inline-flex items-center"
-									>
-										<Loader2 className="w-3 h-3 mr-1 animate-spin" />
-										Deploying
-									</Badge>
-								)}
+								{!release.yanked &&
+									existingDeployment?.status === "InProgress" && (
+										<Badge
+											variant="blue"
+											pill
+											className="inline-flex items-center"
+										>
+											<Loader2 className="w-3 h-3 mr-1 animate-spin" />
+											Deploying
+										</Badge>
+									)}
 							</div>
 							<div className="flex items-center space-x-4 mt-1 text-sm text-gray-600">
 								<div className="flex items-center space-x-1">
@@ -771,6 +772,18 @@ const ReleaseDetailPage = () => {
 						>
 							View Devices
 						</Button>
+						{existingDeployment &&
+							(release.yanked ||
+								existingDeployment.status !== "InProgress") && (
+								<Button
+									variant="soft"
+									tone="gray"
+									to={`/releases/${releaseId}/deployment`}
+									icon={<Rocket className="w-4 h-4" />}
+								>
+									View Deployment
+								</Button>
+							)}
 						{release?.draft ? (
 							<Button
 								variant="solid"

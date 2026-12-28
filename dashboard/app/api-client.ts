@@ -209,6 +209,20 @@ export interface Deployment {
 	updated_at: string;
 }
 
+/**
+ * Where a device stands in its deployment, from the `deployment_device_state` view.
+ */
+export type DeploymentDeviceState =
+	(typeof DeploymentDeviceState)[keyof typeof DeploymentDeviceState];
+
+export const DeploymentDeviceState = {
+	updated: "updated",
+	superseded: "superseded",
+	scheduled: "scheduled",
+	offline: "offline",
+	updating: "updating",
+} as const;
+
 export type DeploymentDeviceWithStatusLabels = { [key: string]: string };
 
 export interface DeploymentDeviceWithStatus {
@@ -218,6 +232,8 @@ export interface DeploymentDeviceWithStatus {
 	last_ping?: string;
 	release_id?: number;
 	serial_number: string;
+	/** The same state the wave summary counts. */
+	state: DeploymentDeviceState;
 	target_release_id?: number;
 }
 
@@ -232,6 +248,20 @@ export interface DeploymentRequest {
 	 * e.g. `canary_device_labels=["label1=a", "label2=b"]`
 	 */
 	canary_device_labels?: string[];
+}
+
+export interface DeploymentWave {
+	offline: number;
+	opens_at: string;
+	scheduled: number;
+	superseded: number;
+	total: number;
+	/** Devices currently on the release whose watchdog services are failing. */
+	unhealthy: number;
+	updated: number;
+	updating: number;
+	/** 0 is the canary; staggered rollout waves start at 1. */
+	wave: number;
 }
 
 export type DeviceLabels = { [key: string]: string };
@@ -1562,6 +1592,20 @@ export type GetReleasesParams = {
 	 * Filter by LTS status. If None, both LTS and non-LTS releases are included.
 	 */
 	lts?: boolean;
+};
+
+export type ApiGetDeploymentDevicesParams = {
+	/**
+	 * Wave to list. Omit to list the canaries (wave 0).
+	 */
+	wave?: number;
+};
+
+export type ApiGetDeploymentServiceHealthParams = {
+	/**
+	 * Wave to list. Omit to list the canaries (wave 0).
+	 */
+	wave?: number;
 };
 
 export type GetTelemetryForDevicesParams = {
@@ -23754,15 +23798,23 @@ export const useApiConfirmFullRollout = <TError = void, TContext = unknown>(
 	);
 };
 
+/**
+ * @summary Devices in one wave of a release's deployment, with their rollout state.
+ */
 export const useApiGetDeploymentDevicesHook = () => {
 	const apiGetDeploymentDevices =
 		useClientMutator<DeploymentDeviceWithStatus[]>();
 
 	return useCallback(
-		(releaseId: number, signal?: AbortSignal) => {
+		(
+			releaseId: number,
+			params?: ApiGetDeploymentDevicesParams,
+			signal?: AbortSignal,
+		) => {
 			return apiGetDeploymentDevices({
 				url: `/releases/${releaseId}/deployment/devices`,
 				method: "GET",
+				params,
 				signal,
 			});
 		},
@@ -23772,12 +23824,23 @@ export const useApiGetDeploymentDevicesHook = () => {
 
 export const getApiGetDeploymentDevicesInfiniteQueryKey = (
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 ) => {
-	return ["infinite", `/releases/${releaseId}/deployment/devices`] as const;
+	return [
+		"infinite",
+		`/releases/${releaseId}/deployment/devices`,
+		...(params ? [params] : []),
+	] as const;
 };
 
-export const getApiGetDeploymentDevicesQueryKey = (releaseId: number) => {
-	return [`/releases/${releaseId}/deployment/devices`] as const;
+export const getApiGetDeploymentDevicesQueryKey = (
+	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
+) => {
+	return [
+		`/releases/${releaseId}/deployment/devices`,
+		...(params ? [params] : []),
+	] as const;
 };
 
 export const useApiGetDeploymentDevicesInfiniteQueryOptions = <
@@ -23787,6 +23850,7 @@ export const useApiGetDeploymentDevicesInfiniteQueryOptions = <
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -23801,13 +23865,13 @@ export const useApiGetDeploymentDevicesInfiniteQueryOptions = <
 
 	const queryKey =
 		queryOptions?.queryKey ??
-		getApiGetDeploymentDevicesInfiniteQueryKey(releaseId);
+		getApiGetDeploymentDevicesInfiniteQueryKey(releaseId, params);
 
 	const apiGetDeploymentDevices = useApiGetDeploymentDevicesHook();
 
 	const queryFn: QueryFunction<
 		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentDevicesHook>>>
-	> = ({ signal }) => apiGetDeploymentDevices(releaseId, signal);
+	> = ({ signal }) => apiGetDeploymentDevices(releaseId, params, signal);
 
 	return {
 		queryKey,
@@ -23833,6 +23897,7 @@ export function useApiGetDeploymentDevicesInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params: undefined | ApiGetDeploymentDevicesParams,
 	options: {
 		query: Partial<
 			UseInfiniteQueryOptions<
@@ -23863,6 +23928,7 @@ export function useApiGetDeploymentDevicesInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -23893,6 +23959,7 @@ export function useApiGetDeploymentDevicesInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -23906,6 +23973,9 @@ export function useApiGetDeploymentDevicesInfinite<
 ): UseInfiniteQueryResult<TData, TError> & {
 	queryKey: DataTag<QueryKey, TData, TError>;
 };
+/**
+ * @summary Devices in one wave of a release's deployment, with their rollout state.
+ */
 
 export function useApiGetDeploymentDevicesInfinite<
 	TData = InfiniteData<
@@ -23914,6 +23984,7 @@ export function useApiGetDeploymentDevicesInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -23929,6 +24000,7 @@ export function useApiGetDeploymentDevicesInfinite<
 } {
 	const queryOptions = useApiGetDeploymentDevicesInfiniteQueryOptions(
 		releaseId,
+		params,
 		options,
 	);
 
@@ -23949,6 +24021,7 @@ export const useApiGetDeploymentDevicesQueryOptions = <
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -23962,13 +24035,14 @@ export const useApiGetDeploymentDevicesQueryOptions = <
 	const { query: queryOptions } = options ?? {};
 
 	const queryKey =
-		queryOptions?.queryKey ?? getApiGetDeploymentDevicesQueryKey(releaseId);
+		queryOptions?.queryKey ??
+		getApiGetDeploymentDevicesQueryKey(releaseId, params);
 
 	const apiGetDeploymentDevices = useApiGetDeploymentDevicesHook();
 
 	const queryFn: QueryFunction<
 		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentDevicesHook>>>
-	> = ({ signal }) => apiGetDeploymentDevices(releaseId, signal);
+	> = ({ signal }) => apiGetDeploymentDevices(releaseId, params, signal);
 
 	return {
 		queryKey,
@@ -23994,6 +24068,7 @@ export function useApiGetDeploymentDevices<
 	TError = unknown,
 >(
 	releaseId: number,
+	params: undefined | ApiGetDeploymentDevicesParams,
 	options: {
 		query: Partial<
 			UseQueryOptions<
@@ -24024,6 +24099,7 @@ export function useApiGetDeploymentDevices<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24054,6 +24130,7 @@ export function useApiGetDeploymentDevices<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24067,6 +24144,9 @@ export function useApiGetDeploymentDevices<
 ): UseQueryResult<TData, TError> & {
 	queryKey: DataTag<QueryKey, TData, TError>;
 };
+/**
+ * @summary Devices in one wave of a release's deployment, with their rollout state.
+ */
 
 export function useApiGetDeploymentDevices<
 	TData = Awaited<
@@ -24075,6 +24155,7 @@ export function useApiGetDeploymentDevices<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentDevicesParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24090,6 +24171,7 @@ export function useApiGetDeploymentDevices<
 } {
 	const queryOptions = useApiGetDeploymentDevicesQueryOptions(
 		releaseId,
+		params,
 		options,
 	);
 
@@ -24536,10 +24618,15 @@ export const useApiGetDeploymentServiceHealthHook = () => {
 		useClientMutator<DeviceServiceHealth[]>();
 
 	return useCallback(
-		(releaseId: number, signal?: AbortSignal) => {
+		(
+			releaseId: number,
+			params?: ApiGetDeploymentServiceHealthParams,
+			signal?: AbortSignal,
+		) => {
 			return apiGetDeploymentServiceHealth({
 				url: `/releases/${releaseId}/deployment/service-health`,
 				method: "GET",
+				params,
 				signal,
 			});
 		},
@@ -24549,15 +24636,23 @@ export const useApiGetDeploymentServiceHealthHook = () => {
 
 export const getApiGetDeploymentServiceHealthInfiniteQueryKey = (
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 ) => {
 	return [
 		"infinite",
 		`/releases/${releaseId}/deployment/service-health`,
+		...(params ? [params] : []),
 	] as const;
 };
 
-export const getApiGetDeploymentServiceHealthQueryKey = (releaseId: number) => {
-	return [`/releases/${releaseId}/deployment/service-health`] as const;
+export const getApiGetDeploymentServiceHealthQueryKey = (
+	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
+) => {
+	return [
+		`/releases/${releaseId}/deployment/service-health`,
+		...(params ? [params] : []),
+	] as const;
 };
 
 export const useApiGetDeploymentServiceHealthInfiniteQueryOptions = <
@@ -24567,6 +24662,7 @@ export const useApiGetDeploymentServiceHealthInfiniteQueryOptions = <
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -24583,13 +24679,13 @@ export const useApiGetDeploymentServiceHealthInfiniteQueryOptions = <
 
 	const queryKey =
 		queryOptions?.queryKey ??
-		getApiGetDeploymentServiceHealthInfiniteQueryKey(releaseId);
+		getApiGetDeploymentServiceHealthInfiniteQueryKey(releaseId, params);
 
 	const apiGetDeploymentServiceHealth = useApiGetDeploymentServiceHealthHook();
 
 	const queryFn: QueryFunction<
 		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentServiceHealthHook>>>
-	> = ({ signal }) => apiGetDeploymentServiceHealth(releaseId, signal);
+	> = ({ signal }) => apiGetDeploymentServiceHealth(releaseId, params, signal);
 
 	return {
 		queryKey,
@@ -24617,6 +24713,7 @@ export function useApiGetDeploymentServiceHealthInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params: undefined | ApiGetDeploymentServiceHealthParams,
 	options: {
 		query: Partial<
 			UseInfiniteQueryOptions<
@@ -24651,6 +24748,7 @@ export function useApiGetDeploymentServiceHealthInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -24685,6 +24783,7 @@ export function useApiGetDeploymentServiceHealthInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -24708,6 +24807,7 @@ export function useApiGetDeploymentServiceHealthInfinite<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseInfiniteQueryOptions<
@@ -24725,6 +24825,7 @@ export function useApiGetDeploymentServiceHealthInfinite<
 } {
 	const queryOptions = useApiGetDeploymentServiceHealthInfiniteQueryOptions(
 		releaseId,
+		params,
 		options,
 	);
 
@@ -24745,6 +24846,7 @@ export const useApiGetDeploymentServiceHealthQueryOptions = <
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24761,13 +24863,13 @@ export const useApiGetDeploymentServiceHealthQueryOptions = <
 
 	const queryKey =
 		queryOptions?.queryKey ??
-		getApiGetDeploymentServiceHealthQueryKey(releaseId);
+		getApiGetDeploymentServiceHealthQueryKey(releaseId, params);
 
 	const apiGetDeploymentServiceHealth = useApiGetDeploymentServiceHealthHook();
 
 	const queryFn: QueryFunction<
 		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentServiceHealthHook>>>
-	> = ({ signal }) => apiGetDeploymentServiceHealth(releaseId, signal);
+	> = ({ signal }) => apiGetDeploymentServiceHealth(releaseId, params, signal);
 
 	return {
 		queryKey,
@@ -24795,6 +24897,7 @@ export function useApiGetDeploymentServiceHealth<
 	TError = unknown,
 >(
 	releaseId: number,
+	params: undefined | ApiGetDeploymentServiceHealthParams,
 	options: {
 		query: Partial<
 			UseQueryOptions<
@@ -24829,6 +24932,7 @@ export function useApiGetDeploymentServiceHealth<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24863,6 +24967,7 @@ export function useApiGetDeploymentServiceHealth<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24886,6 +24991,7 @@ export function useApiGetDeploymentServiceHealth<
 	TError = unknown,
 >(
 	releaseId: number,
+	params?: ApiGetDeploymentServiceHealthParams,
 	options?: {
 		query?: Partial<
 			UseQueryOptions<
@@ -24903,8 +25009,344 @@ export function useApiGetDeploymentServiceHealth<
 } {
 	const queryOptions = useApiGetDeploymentServiceHealthQueryOptions(
 		releaseId,
+		params,
 		options,
 	);
+
+	const query = useQuery(queryOptions, queryClient) as UseQueryResult<
+		TData,
+		TError
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+	return withQueryKey(query, queryOptions.queryKey);
+}
+
+/**
+ * @summary Wave-by-wave progress of a release's deployment. Wave 0 is the canary;
+a confirmed full rollout adds waves 1 and up.
+ */
+export const useApiGetDeploymentWavesHook = () => {
+	const apiGetDeploymentWaves = useClientMutator<DeploymentWave[]>();
+
+	return useCallback(
+		(releaseId: number, signal?: AbortSignal) => {
+			return apiGetDeploymentWaves({
+				url: `/releases/${releaseId}/deployment/waves`,
+				method: "GET",
+				signal,
+			});
+		},
+		[apiGetDeploymentWaves],
+	);
+};
+
+export const getApiGetDeploymentWavesInfiniteQueryKey = (releaseId: number) => {
+	return ["infinite", `/releases/${releaseId}/deployment/waves`] as const;
+};
+
+export const getApiGetDeploymentWavesQueryKey = (releaseId: number) => {
+	return [`/releases/${releaseId}/deployment/waves`] as const;
+};
+
+export const useApiGetDeploymentWavesInfiniteQueryOptions = <
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+) => {
+	const { query: queryOptions } = options ?? {};
+
+	const queryKey =
+		queryOptions?.queryKey ??
+		getApiGetDeploymentWavesInfiniteQueryKey(releaseId);
+
+	const apiGetDeploymentWaves = useApiGetDeploymentWavesHook();
+
+	const queryFn: QueryFunction<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	> = ({ signal }) => apiGetDeploymentWaves(releaseId, signal);
+
+	return {
+		queryKey,
+		queryFn,
+		enabled: releaseId !== null && releaseId !== undefined,
+		...queryOptions,
+	} as UseInfiniteQueryOptions<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+		TError,
+		TData
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+};
+
+export type ApiGetDeploymentWavesInfiniteQueryResult = NonNullable<
+	Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+>;
+export type ApiGetDeploymentWavesInfiniteQueryError = unknown;
+
+export function useApiGetDeploymentWavesInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options: {
+		query: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				DefinedInitialDataOptions<
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+					TError,
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): DefinedUseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDeploymentWavesInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				UndefinedInitialDataOptions<
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+					TError,
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDeploymentWavesInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+/**
+ * @summary Wave-by-wave progress of a release's deployment. Wave 0 is the canary;
+a confirmed full rollout adds waves 1 and up.
+ */
+
+export function useApiGetDeploymentWavesInfinite<
+	TData = InfiniteData<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseInfiniteQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseInfiniteQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+} {
+	const queryOptions = useApiGetDeploymentWavesInfiniteQueryOptions(
+		releaseId,
+		options,
+	);
+
+	const query = useInfiniteQuery(
+		queryOptions,
+		queryClient,
+	) as UseInfiniteQueryResult<TData, TError> & {
+		queryKey: DataTag<QueryKey, TData, TError>;
+	};
+
+	return withQueryKey(query, queryOptions.queryKey);
+}
+
+export const useApiGetDeploymentWavesQueryOptions = <
+	TData = Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+) => {
+	const { query: queryOptions } = options ?? {};
+
+	const queryKey =
+		queryOptions?.queryKey ?? getApiGetDeploymentWavesQueryKey(releaseId);
+
+	const apiGetDeploymentWaves = useApiGetDeploymentWavesHook();
+
+	const queryFn: QueryFunction<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+	> = ({ signal }) => apiGetDeploymentWaves(releaseId, signal);
+
+	return {
+		queryKey,
+		queryFn,
+		enabled: releaseId !== null && releaseId !== undefined,
+		...queryOptions,
+	} as UseQueryOptions<
+		Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+		TError,
+		TData
+	> & { queryKey: DataTag<QueryKey, TData, TError> };
+};
+
+export type ApiGetDeploymentWavesQueryResult = NonNullable<
+	Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+>;
+export type ApiGetDeploymentWavesQueryError = unknown;
+
+export function useApiGetDeploymentWaves<
+	TData = Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options: {
+		query: Partial<
+			UseQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				DefinedInitialDataOptions<
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+					TError,
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): DefinedUseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDeploymentWaves<
+	TData = Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		> &
+			Pick<
+				UndefinedInitialDataOptions<
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+					TError,
+					Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>
+				>,
+				"initialData"
+			>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+export function useApiGetDeploymentWaves<
+	TData = Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+};
+/**
+ * @summary Wave-by-wave progress of a release's deployment. Wave 0 is the canary;
+a confirmed full rollout adds waves 1 and up.
+ */
+
+export function useApiGetDeploymentWaves<
+	TData = Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+	TError = unknown,
+>(
+	releaseId: number,
+	options?: {
+		query?: Partial<
+			UseQueryOptions<
+				Awaited<ReturnType<ReturnType<typeof useApiGetDeploymentWavesHook>>>,
+				TError,
+				TData
+			>
+		>;
+	},
+	queryClient?: QueryClient,
+): UseQueryResult<TData, TError> & {
+	queryKey: DataTag<QueryKey, TData, TError>;
+} {
+	const queryOptions = useApiGetDeploymentWavesQueryOptions(releaseId, options);
 
 	const query = useQuery(queryOptions, queryClient) as UseQueryResult<
 		TData,
