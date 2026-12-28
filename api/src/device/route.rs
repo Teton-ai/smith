@@ -2423,7 +2423,8 @@ async fn record_device_archival(
         "UPDATE device
         SET archived = true,
             approved = false,
-            token = NULL
+            token = NULL,
+            jwts_invalidated_at = clock_timestamp()
         WHERE id = $1",
         device_id
     )
@@ -2966,6 +2967,7 @@ async fn record_device_revocation(
             approved_by_user_id = NULL,
             approved_at = NULL,
             token = NULL,
+            jwts_invalidated_at = clock_timestamp(),
             release_id = NULL,
             target_release_id = NULL,
             target_release_eligible_at = NULL
@@ -5329,9 +5331,13 @@ mod approval_attribution {
 #[cfg(test)]
 mod device_revocation {
     use super::{record_device_approval, record_device_archival, record_device_revocation};
-    use crate::device::load_device_poll_state;
-    use crate::handlers::device_by_opaque_token;
+    use crate::State;
+    use crate::device::{load_device_poll_state, register_device};
+    use crate::handlers::{AuthedDevice, device_by_opaque_token};
+    use anyhow::Context;
     use axum::http::StatusCode;
+    use chrono::{DateTime, Utc};
+    use smith::utils::schema::DeviceRegistration;
     use sqlx::PgPool;
 
     async fn insert_approved_device(
@@ -5458,6 +5464,52 @@ mod device_revocation {
     /// must not authenticate them.
     #[sqlx::test]
     #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn recent_revocations_lists_revoked_and_archived_devices(
+        pool: PgPool,
+    ) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let revoked = insert_approved_device(&pool, "list-revoked", "token-1").await?;
+        let archived = insert_approved_device(&pool, "list-archived", "token-2").await?;
+        let expired = insert_approved_device(&pool, "list-expired", "token-3").await?;
+        insert_approved_device(&pool, "list-active", "token-4").await?;
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, revoked, user).await?;
+        record_device_archival(&mut tx, archived, user).await?;
+        record_device_revocation(&mut tx, expired, user).await?;
+        tx.commit().await?;
+        sqlx::query(
+            "UPDATE device SET jwts_invalidated_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+        )
+        .bind(expired)
+        .execute(&pool)
+        .await?;
+        // Re-approval must not drop the entry: JWTs from before it still exist.
+        let mut tx = pool.begin().await?;
+        record_device_approval(&mut tx, revoked, user).await?;
+        tx.commit().await?;
+
+        let mut listed: Vec<_> = crate::auth::route::recent_revocations(&pool, 3600)
+            .await?
+            .into_iter()
+            .map(|revocation| (revocation.device_id, revocation.reject_jwts_issued_until))
+            .collect();
+        listed.sort_unstable();
+        // The list must include the margin Smith applies to its own checks.
+        let expected: Vec<(i32, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT id, jwts_invalidated_at + INTERVAL '10 seconds' FROM device
+             WHERE id IN ($1, $2) ORDER BY id",
+        )
+        .bind(revoked)
+        .bind(archived)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(listed, expected);
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
     async fn token_alone_does_not_authenticate(pool: PgPool) -> anyhow::Result<()> {
         let unapproved = insert_approved_device(&pool, "legacy-revoked", "legacy-token").await?;
         sqlx::query("UPDATE device SET approved = false WHERE id = $1")
@@ -5477,6 +5529,91 @@ mod device_revocation {
             );
             assert!(!is_active(&pool, id).await?);
         }
+        Ok(())
+    }
+
+    async fn jwt_status(state: &State, jwt: &str) -> anyhow::Result<Option<StatusCode>> {
+        use axum::extract::FromRequestParts;
+        let (mut parts, ()) = axum::http::Request::builder()
+            .header("authorization", format!("Bearer {jwt}"))
+            .extension(state.clone())
+            .body(())?
+            .into_parts();
+        Ok(AuthedDevice::from_request_parts(&mut parts, &())
+            .await
+            .err()
+            .map(|response| response.status()))
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn revoke_and_archive_reject_existing_jwt(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let state = State::test_state(pool.clone())?;
+        let revoked = insert_approved_device(&pool, "jwt-revoked", "jwt-revoked-token").await?;
+        let archived = insert_approved_device(&pool, "jwt-archived", "jwt-archived-token").await?;
+        let revoked_jwt = state.device_jwt_signer.mint(revoked, "jwt-revoked")?;
+        let archived_jwt = state.device_jwt_signer.mint(archived, "jwt-archived")?;
+        assert_eq!(jwt_status(&state, &revoked_jwt).await?, None);
+        assert_eq!(jwt_status(&state, &archived_jwt).await?, None);
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, revoked, user).await?;
+        record_device_archival(&mut tx, archived, user).await?;
+        tx.commit().await?;
+
+        for jwt in [revoked_jwt, archived_jwt] {
+            assert_eq!(
+                jwt_status(&state, &jwt).await?,
+                Some(StatusCode::UNAUTHORIZED)
+            );
+        }
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs Postgres with pg_partman; run with --test-threads=1"]
+    async fn reregistration_does_not_revive_old_jwt(pool: PgPool) -> anyhow::Result<()> {
+        let user = insert_user(&pool).await?;
+        let state = State::test_state(pool.clone())?;
+        let serial = "jwt-reregistered";
+        let device = insert_approved_device(&pool, serial, "old-token").await?;
+        let jwt = state.device_jwt_signer.mint(device, serial)?;
+        let issued_at = state.device_jwt_signer.verify(&jwt)?.iat;
+
+        let mut tx = pool.begin().await?;
+        record_device_revocation(&mut tx, device, user).await?;
+        record_device_approval(&mut tx, device, user).await?;
+        tx.commit().await?;
+        // Registration copies the default variables onto the device.
+        sqlx::query("INSERT INTO variable_preset (title, variables) VALUES ('DEFAULT', '[]')")
+            .execute(&pool)
+            .await?;
+        let registration = DeviceRegistration {
+            serial_number: serial.into(),
+            wifi_mac: String::new(),
+        };
+        register_device(registration, &pool, state.config).await?;
+
+        assert_eq!(
+            jwt_status(&state, &jwt).await?,
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        // `/smith/home` makes the same check against its poll state.
+        let poll_state = load_device_poll_state(device, &pool)
+            .await?
+            .context("device missing")?;
+        assert!(poll_state.is_active());
+        assert!(!poll_state.accepts_jwt_issued_at(Some(issued_at)));
+
+        // The same JWT is newer than a revocation from a minute ago.
+        sqlx::query(
+            "UPDATE device SET jwts_invalidated_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(device)
+        .execute(&pool)
+        .await?;
+        assert_eq!(jwt_status(&state, &jwt).await?, None);
         Ok(())
     }
 }

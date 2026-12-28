@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE device\n        SET approved = false,\n            approved_by_user_id = NULL,\n            approved_at = NULL,\n            token = NULL,\n            jwts_invalidated_at = clock_timestamp(),\n            release_id = NULL,\n            target_release_id = NULL,\n            target_release_eligible_at = NULL\n        WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2d16471025d23b59e93be1eb440795534c2ef10ad6e5647989cc7a5956692c9d"
+}

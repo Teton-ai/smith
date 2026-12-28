@@ -5,8 +5,8 @@ Use isolated Postgres and S3-compatible storage. Do not use a production databas
 1. Create a test database with this fixture.
 
    ```sql
-   CREATE TABLE device (id integer PRIMARY KEY, serial_number text, token text);
-   INSERT INTO device VALUES (1, 'one', 'one-token'), (2, 'two', 'two-token');
+   CREATE TABLE device (id integer PRIMARY KEY, serial_number text, token text, approved boolean NOT NULL DEFAULT true, archived boolean NOT NULL DEFAULT false, jwts_invalidated_at timestamptz);
+   INSERT INTO device (id, serial_number, token) VALUES (1, 'one', 'one-token'), (2, 'two', 'two-token');
    ```
 
 2. Create both test buckets. For MinIO, set `MINIO_DOMAIN=localhost` and ensure bucket subdomains of `localhost` resolve to loopback.

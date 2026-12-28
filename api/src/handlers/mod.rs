@@ -1,6 +1,7 @@
 pub mod packages;
 
 use crate::State;
+use crate::auth::device_jwt::is_jwt_invalidated;
 use axum::{
     async_trait,
     extract::{Extension, FromRequestParts},
@@ -17,7 +18,17 @@ use tracing::error;
 pub struct AuthedDevice {
     pub id: i32,
     pub serial_number: String,
+    /// `iat` of the JWT the device authenticated with, or `None` for an opaque
+    /// token. Handlers using `UncheckedAuthedDevice` must check it against the
+    /// device's last revocation.
+    pub jwt_issued_at: Option<u64>,
 }
+
+/// Like `AuthedDevice`, but a JWT is trusted without checking that its device
+/// is still active or was not revoked since. Only for handlers that check both
+/// themselves after shedding load, such as `/smith/home`.
+#[derive(Debug)]
+pub struct UncheckedAuthedDevice(pub AuthedDevice);
 
 /// A device authenticated by its long-lived opaque token only, never a JWT.
 /// Used to mint JWTs, so a JWT cannot be renewed with itself and outlive the
@@ -73,7 +84,69 @@ pub(crate) async fn device_by_opaque_token(
     Ok(AuthedDevice {
         id: device.id,
         serial_number: device.serial_number,
+        jwt_issued_at: None,
     })
+}
+
+/// A revoked or archived device keeps a valid JWT until it expires, so a JWT
+/// only authenticates while its device is still approved, unarchived and holds
+/// a token, and only if it was issued after the last revocation.
+async fn jwt_device_is_active(
+    pool: &sqlx::PgPool,
+    id: i32,
+    issued_at: u64,
+) -> Result<bool, Response> {
+    let device = sqlx::query!(
+        r#"
+        SELECT jwts_invalidated_at
+        FROM device
+        WHERE
+            id = $1 AND
+            token IS NOT NULL AND
+            approved AND
+            NOT archived
+        "#,
+        id
+    )
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| {
+        error!("Database error: {:?}", err);
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })?;
+    Ok(device.is_some_and(|device| !is_jwt_invalidated(issued_at, device.jwts_invalidated_at)))
+}
+
+async fn authenticate<S>(
+    parts: &mut Parts,
+    state: &S,
+    check_jwt_device_active: bool,
+) -> Result<AuthedDevice, Response>
+where
+    S: Send + Sync,
+{
+    let (token, state) = bearer_and_state(parts, state).await?;
+
+    // Try the token as a device JWT first; if it isn't a valid one, fall
+    // back to the opaque-token lookup below.
+    if let Ok(claims) = state.device_jwt_signer.verify(&token) {
+        let id = claims
+            .sub
+            .parse::<i32>()
+            .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+
+        if check_jwt_device_active && !jwt_device_is_active(&state.pg_pool, id, claims.iat).await? {
+            return Err(StatusCode::UNAUTHORIZED.into_response());
+        }
+
+        return Ok(AuthedDevice {
+            id,
+            serial_number: claims.serial,
+            jwt_issued_at: Some(claims.iat),
+        });
+    }
+
+    device_by_opaque_token(&state.pg_pool, &token).await
 }
 
 #[async_trait]
@@ -84,23 +157,21 @@ where
     type Rejection = Response;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let (token, state) = bearer_and_state(parts, state).await?;
+        authenticate(parts, state, true).await
+    }
+}
 
-        // Try the token as a device JWT first; if it isn't a valid one, fall
-        // back to the opaque-token lookup below.
-        if let Ok(claims) = state.device_jwt_signer.verify(&token) {
-            let id = claims
-                .sub
-                .parse::<i32>()
-                .map_err(|_| StatusCode::UNAUTHORIZED.into_response())?;
+#[async_trait]
+impl<S> FromRequestParts<S> for UncheckedAuthedDevice
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
 
-            return Ok(AuthedDevice {
-                id,
-                serial_number: claims.serial,
-            });
-        }
-
-        device_by_opaque_token(&state.pg_pool, &token).await
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        authenticate(parts, state, false)
+            .await
+            .map(UncheckedAuthedDevice)
     }
 }
 

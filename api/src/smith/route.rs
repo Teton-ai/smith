@@ -2,7 +2,7 @@ use crate::device::{
     RegistrationError, load_device_poll_state, resolve_target_release, save_last_ping_with_ip,
     save_release_id,
 };
-use crate::handlers::AuthedDevice;
+use crate::handlers::{AuthedDevice, UncheckedAuthedDevice};
 use crate::home::Saved;
 use crate::ip_address::{extract_client_ip, registration_client_ip};
 use crate::storage::{Storage, UploadMetrics};
@@ -114,7 +114,7 @@ async fn acquire_home_permit(
 )]
 pub async fn home(
     headers: HeaderMap,
-    device: AuthedDevice,
+    UncheckedAuthedDevice(device): UncheckedAuthedDevice,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(state): Extension<State>,
     body: Bytes,
@@ -135,7 +135,11 @@ pub async fn home(
     // pre-existing JWT must be cut off before queued commands leave) and feeds
     // settings auto-apply, target release, and release-id persistence.
     let poll_state = match load_device_poll_state(device.id, &state.pg_pool).await {
-        Ok(Some(poll_state)) if poll_state.is_active() => poll_state,
+        Ok(Some(poll_state))
+            if poll_state.is_active() && poll_state.accepts_jwt_issued_at(device.jwt_issued_at) =>
+        {
+            poll_state
+        }
         Ok(_) => return StatusCode::UNAUTHORIZED.into_response(),
         Err(err) => {
             error!("Failed to load device {} poll state: {err}", device.id);
