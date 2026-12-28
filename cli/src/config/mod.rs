@@ -16,6 +16,8 @@ struct Profile {
     server: String,
     tunnel_server: String,
     tunnel_username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tunnel_host_key: Option<String>,
     color: String,
     #[serde(default)]
     ask: bool,
@@ -144,6 +146,20 @@ impl Config {
 
     pub fn current_tunnel_server(&self) -> String {
         self.profile[&self.current_profile].tunnel_server.clone()
+    }
+
+    pub fn current_tunnel_host_key(&self) -> Option<String> {
+        self.profile
+            .get(&self.current_profile)
+            .and_then(|profile| profile.tunnel_host_key.clone())
+    }
+
+    pub async fn pin_tunnel_host_key(&mut self, fingerprint: String) -> anyhow::Result<()> {
+        let profile = self.profile.get_mut(&self.current_profile).ok_or_else(|| {
+            anyhow::anyhow!("Current profile '{}' does not exist", self.current_profile)
+        })?;
+        profile.tunnel_host_key = Some(fingerprint);
+        self.save().await
     }
 
     pub async fn get_identity_pub_key(&self) -> anyhow::Result<String> {

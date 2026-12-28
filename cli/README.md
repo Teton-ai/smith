@@ -28,6 +28,14 @@ On first run, `sm` will prompt you to create a configuration file. The CLI store
 - macOS: `~/Library/Application Support/smith/config.toml`
 - Windows: `%APPDATA%\smith\config.toml`
 
+Tunnel server host keys are pinned on first connect and verified on subsequent connections. You can
+also set `tunnel_host_key` in a profile to a SHA256 fingerprint or an OpenSSH public key:
+
+```toml
+[profile.production]
+tunnel_host_key = "SHA256:..."
+```
+
 ## Authentication
 
 Before using the CLI, you need to authenticate:

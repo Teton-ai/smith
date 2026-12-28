@@ -1812,6 +1812,18 @@ async fn main() -> anyhow::Result<()> {
                 serial_number,
                 override_user,
             } => {
+                let expected_host_key = config
+                    .current_tunnel_host_key()
+                    .map(|pin| {
+                        tunnel::parse_tunnel_host_key_pin(&pin).with_context(|| {
+                            format!(
+                                "Invalid profile field `tunnel_host_key` for profile `{}`",
+                                config.current_profile
+                            )
+                        })
+                    })
+                    .transpose()?;
+
                 let secrets = auth::get_secrets(&config)
                     .await
                     .with_context(|| "Error getting token")?
@@ -1881,13 +1893,25 @@ async fn main() -> anyhow::Result<()> {
                 tokio::time::sleep(Duration::from_secs(10)).await;
 
                 let tunnel_server = config.current_tunnel_server();
+                let host = tunnel_server.clone();
+                let pin_on_first_use = expected_host_key.is_none();
                 let mut ssh = Session::connect(
                     config.get_identity_file(),
                     username,
                     None,
                     (tunnel_server, port),
+                    expected_host_key,
+                    host,
                 )
                 .await?;
+                if pin_on_first_use {
+                    let fingerprint = ssh.server_host_key_fingerprint().to_owned();
+                    println!(
+                        "Pinned tunnel server host key {} for profile {} (trust on first use)",
+                        fingerprint, config.current_profile
+                    );
+                    config.pin_tunnel_host_key(fingerprint).await?;
+                }
                 println!("Connected");
                 // We're using `termion` to put the terminal into raw mode, so that we can
                 // display the output of interactive applications correctly

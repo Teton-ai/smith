@@ -1,14 +1,20 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use russh::keys::*;
 use russh::*;
 use std::convert::TryFrom;
 use std::path::Path;
 use std::time::Duration;
-use std::{env, sync::Arc};
+use std::{
+    env,
+    sync::{Arc, Mutex},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::ToSocketAddrs;
 
-struct Client {}
+struct Client {
+    expected_host_key: Option<ssh_key::Fingerprint>,
+    presented_host_key: Arc<Mutex<Option<ssh_key::Fingerprint>>>,
+}
 
 // More SSH event handlers
 // can be defined in this trait
@@ -18,9 +24,15 @@ impl client::Handler for Client {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &ssh_key::PublicKey,
+        server_public_key: &ssh_key::PublicKey,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let fingerprint = server_public_key.fingerprint(HashAlg::Sha256);
+        let mut presented_host_key = match self.presented_host_key.lock() {
+            Ok(presented_host_key) => presented_host_key,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *presented_host_key = Some(fingerprint);
+        Ok(host_key_matches(self.expected_host_key, fingerprint))
     }
 }
 
@@ -29,6 +41,39 @@ impl client::Handler for Client {
 /// that handles the input/output event loop
 pub struct Session {
     session: client::Handle<Client>,
+    server_host_key_fingerprint: String,
+}
+
+fn host_key_matches(
+    expected: Option<ssh_key::Fingerprint>,
+    presented: ssh_key::Fingerprint,
+) -> bool {
+    expected.is_none_or(|expected| expected == presented)
+}
+
+pub fn parse_tunnel_host_key_pin(value: &str) -> Result<ssh_key::Fingerprint> {
+    if value.starts_with("SHA256:") {
+        let fingerprint = value
+            .parse::<ssh_key::Fingerprint>()
+            .context("Expected a valid SHA256 tunnel host key fingerprint")?;
+        if !fingerprint.is_sha256() {
+            anyhow::bail!("Expected a valid SHA256 tunnel host key fingerprint");
+        }
+        return Ok(fingerprint);
+    }
+
+    let public_key = ssh_key::PublicKey::from_openssh(value)
+        .context("Expected a SHA256 fingerprint or an OpenSSH public key")?;
+    Ok(public_key.fingerprint(HashAlg::Sha256))
+}
+
+fn read_presented_host_key(
+    presented_host_key: &Mutex<Option<ssh_key::Fingerprint>>,
+) -> Option<ssh_key::Fingerprint> {
+    match presented_host_key.lock() {
+        Ok(presented_host_key) => *presented_host_key,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
 }
 
 fn ssh_term(term: Option<&str>) -> &str {
@@ -45,8 +90,11 @@ impl Session {
         user: impl Into<String>,
         openssh_cert_path: Option<P>,
         addrs: A,
+        expected_host_key: Option<ssh_key::Fingerprint>,
+        host: impl Into<String>,
     ) -> Result<Self> {
         let key_pair = load_secret_key(key_path, None)?;
+        let host = host.into();
 
         // load ssh certificate
         let mut openssh_cert = None;
@@ -60,9 +108,27 @@ impl Session {
         };
 
         let config = Arc::new(config);
-        let sh = Client {};
+        let presented_host_key = Arc::new(Mutex::new(None));
+        let sh = Client {
+            expected_host_key,
+            presented_host_key: Arc::clone(&presented_host_key),
+        };
 
-        let mut session = client::connect(config, addrs, sh).await?;
+        let mut session = match client::connect(config, addrs, sh).await {
+            Ok(session) => session,
+            Err(error) => {
+                if let (Some(expected), Some(presented)) = (
+                    expected_host_key,
+                    read_presented_host_key(&presented_host_key),
+                ) && !host_key_matches(Some(expected), presented)
+                {
+                    anyhow::bail!(
+                        "tunnel server host key mismatch for {host}: expected {expected}, got {presented}; possible man-in-the-middle. If the server key legitimately changed, update tunnel_host_key in ~/.smith/config.toml"
+                    );
+                }
+                return Err(error.into());
+            }
+        };
 
         let auth_res = match openssh_cert {
             Some(cert) => {
@@ -87,7 +153,17 @@ impl Session {
             anyhow::bail!("SSH authentication failed");
         }
 
-        Ok(Self { session })
+        let server_host_key_fingerprint = read_presented_host_key(&presented_host_key)
+            .ok_or_else(|| anyhow::anyhow!("SSH server did not present a host key"))?;
+
+        Ok(Self {
+            session,
+            server_host_key_fingerprint: server_host_key_fingerprint.to_string(),
+        })
+    }
+
+    pub fn server_host_key_fingerprint(&self) -> &str {
+        &self.server_host_key_fingerprint
     }
 
     pub async fn call(&mut self) -> Result<u32> {
@@ -166,12 +242,47 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::ssh_term;
+    use super::{host_key_matches, parse_tunnel_host_key_pin, ssh_term};
+    use russh::keys::*;
 
     #[test]
     fn uses_remote_compatible_term_for_ghostty() {
         assert_eq!(ssh_term(Some("xterm-ghostty")), "xterm-256color");
         assert_eq!(ssh_term(Some("screen-256color")), "screen-256color");
         assert_eq!(ssh_term(None), "xterm");
+    }
+
+    #[test]
+    fn accepts_matching_host_key_and_rejects_mismatches() -> anyhow::Result<()> {
+        let private_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+        let fingerprint = private_key.public_key().fingerprint(HashAlg::Sha256);
+        let other_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+        let other_fingerprint = other_key.public_key().fingerprint(HashAlg::Sha256);
+
+        assert!(host_key_matches(Some(fingerprint), fingerprint));
+        assert!(!host_key_matches(Some(fingerprint), other_fingerprint));
+        assert!(host_key_matches(None, fingerprint));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_sha256_fingerprint_and_openssh_public_key_pins() -> anyhow::Result<()> {
+        let private_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+        let public_key = private_key.public_key();
+        let fingerprint = public_key.fingerprint(HashAlg::Sha256);
+        let openssh_key = format!("{} test-key", public_key.to_openssh()?);
+
+        assert_eq!(
+            parse_tunnel_host_key_pin(&fingerprint.to_string())?,
+            fingerprint
+        );
+        assert_eq!(parse_tunnel_host_key_pin(&openssh_key)?, fingerprint);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_garbage_host_key_pins() {
+        assert!(parse_tunnel_host_key_pin("not a host key").is_err());
+        assert!(parse_tunnel_host_key_pin("SHA256:not-base64").is_err());
     }
 }
