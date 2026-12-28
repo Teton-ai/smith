@@ -17,7 +17,7 @@ use smith::utils::schema;
 use std::error::Error;
 use std::io::{Cursor, Read};
 use tempfile::NamedTempFile;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use utoipa::IntoParams;
 
 const PACKAGES_TAG: &str = "packages";
@@ -65,6 +65,7 @@ pub struct ReleasePackageRequest {
     responses(
         (status = 403, description = "Missing releases:write permission"),
         (status = 200, description = "Sucess releasing package"),
+        (status = 400, description = "Unsafe package filename"),
         (status = 500, description = "Failure", body = String),
     ),
     security(
@@ -81,6 +82,10 @@ pub async fn release_package(
         return Err(StatusCode::FORBIDDEN);
     }
     let file_name = file.metadata.file_name.unwrap_or(String::from("data.bin"));
+    if !is_safe_package_file_name(&file_name) {
+        warn!("Rejected unsafe package filename");
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let mut buf = Vec::new();
     file.contents.read_to_end(&mut buf).map_err(|err| {
@@ -153,6 +158,40 @@ fn parse_appimage_filename(filename: &str) -> Option<(String, String, String)> {
     let version = parts[1].to_string();
     let name = parts[2].to_string();
     Some((name, version, arch))
+}
+
+fn is_safe_package_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '\0'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_package_file_name;
+
+    #[test]
+    fn package_filename_safety() {
+        for name in ["../x.deb", "/etc/x", "a\\b.deb", "bad\0name.deb", "..", ""] {
+            assert!(
+                !is_safe_package_file_name(name),
+                "{name:?} should be rejected"
+            );
+        }
+
+        for name in [
+            "smith_1.2.3_amd64.deb",
+            "Teton Craft Table_0.1.0_amd64.AppImage",
+        ] {
+            assert!(
+                is_safe_package_file_name(name),
+                "{name:?} should be accepted"
+            );
+        }
+    }
 }
 
 #[utoipa::path(
