@@ -69,6 +69,7 @@ fn storage_error(error: anyhow::Error) -> UploadError {
 
 #[derive(Deserialize, ToSchema)]
 pub struct OpenUpload {
+    /// Relative object key. The object is stored under `devices/{device_id}/{key}`; use the returned URL as the authoritative object location.
     key: String,
     size_bytes: i64,
     checksum: String,
@@ -102,17 +103,31 @@ pub struct PartUrl {
     url: String,
 }
 
+fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.chars().any(char::is_control)
+        && !key.contains('\\')
+        && !key
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+}
+
+pub(crate) fn device_key(device_id: i32, key: &str) -> Result<String, StatusCode> {
+    if !valid_key(key) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // The prefix scopes every object to its uploading device so one device cannot overwrite another's.
+    let key = format!("devices/{device_id}/{key}");
+    if key.len() > 1024 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(key)
+}
+
 fn validate(request: &OpenUpload) -> Result<(), StatusCode> {
     if request.size_bytes <= 0
         || request.size_bytes > MAX_SIZE
-        || request.key.is_empty()
-        || request.key.len() > 1024
-        || request.key.chars().any(char::is_control)
-        || request.key.contains('\\')
-        || request
-            .key
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
+        || !valid_key(&request.key)
         || request.checksum.len() != 64
         || !request
             .checksum
@@ -304,13 +319,14 @@ fn cdn_url(cdn: &str, prefix: &str, presigned: &str) -> anyhow::Result<String> {
 }
 
 #[utoipa::path(post,path="/smith/upload-sessions",request_body=OpenUpload,
-    responses((status=200,body=OpenedUpload),(status=400,description="Invalid upload")),security(("device_token"=[])))]
+    responses((status=200,body=OpenedUpload),(status=400,description="Invalid upload. Objects are stored under devices/{device_id}/; the returned URL is the authoritative object location.")),security(("device_token"=[])))]
 pub async fn open(
     device: AuthedDevice,
     Extension(state): Extension<State>,
     Json(request): Json<OpenUpload>,
 ) -> Result<Json<OpenedUpload>, UploadError> {
     validate(&request)?;
+    let key = device_key(device.id, &request.key)?;
     let bucket = if request.sensitive {
         &state.config.data_engine_bucket_name
     } else {
@@ -320,7 +336,7 @@ pub async fn open(
         Some(crc64nvme) => {
             Storage::initiate_crc_multipart(
                 bucket,
-                &request.key,
+                &key,
                 "application/octet-stream",
                 "attachment",
                 crc64nvme,
@@ -328,20 +344,15 @@ pub async fn open(
             .await
         }
         None => {
-            Storage::initiate_multipart(
-                bucket,
-                &request.key,
-                "application/octet-stream",
-                "attachment",
-            )
-            .await
+            Storage::initiate_multipart(bucket, &key, "application/octet-stream", "attachment")
+                .await
         }
     }
     .map_err(storage_error)?;
     let claims = UploadClaims {
         device_id: device.id,
         bucket: bucket.clone(),
-        key: request.key,
+        key,
         upload_id: upload_id.clone(),
         size_bytes: request.size_bytes,
         checksum: request.checksum,
@@ -663,6 +674,25 @@ pub async fn complete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_keys_are_scoped_and_validated() {
+        assert_eq!(
+            device_key(2, "clips/a.mp4"),
+            Ok("devices/2/clips/a.mp4".into())
+        );
+        assert_eq!(
+            device_key(2, "devices/1/clips/a.mp4"),
+            Ok("devices/2/devices/1/clips/a.mp4".into())
+        );
+        for key in ["", "/a", "a/../b", "a//b", "a\\b", ".."] {
+            assert_eq!(device_key(2, key), Err(StatusCode::BAD_REQUEST), "{key:?}");
+        }
+        assert_eq!(
+            device_key(2, &"a".repeat(1024)),
+            Err(StatusCode::BAD_REQUEST)
+        );
+    }
 
     #[test]
     fn validates_crc64nvme_as_eight_base64_bytes() {

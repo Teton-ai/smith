@@ -416,6 +416,7 @@ pub async fn fetch_package(
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UploadResult {
+    /// Authoritative object location, including the device-scoped key prefix.
     pub url: String,
 }
 
@@ -441,6 +442,7 @@ fn uploads_busy() -> Response {
 #[utoipa::path(
   post,
   path = "/smith/upload",
+  description = "Uploads a file under devices/{device_id}/. The returned URL is the authoritative object location.",
   params(
         UploadParams
   ),
@@ -471,10 +473,10 @@ pub async fn upload_file(
         &state.config.assets_bucket_name
     };
 
-    let mut file_name = String::new();
+    let mut relative = String::new();
     if let Some(prefix) = path {
-        file_name.push_str(&prefix.0);
-        file_name.push('/');
+        relative.push_str(&prefix.0);
+        relative.push('/');
     }
 
     let started = Instant::now();
@@ -502,18 +504,15 @@ pub async fn upload_file(
         .next_field()
         .await
         .map_err(|err| {
-            log_abort(0, &file_name, &err);
+            log_abort(0, &relative, &err);
             StatusCode::BAD_REQUEST
         })?
         .ok_or(StatusCode::BAD_REQUEST)?;
     let Some(local_file_name) = field.file_name() else {
         return Err(StatusCode::BAD_REQUEST.into());
     };
-    file_name.push_str(local_file_name);
-
-    if file_name.is_empty() {
-        return Err(StatusCode::BAD_REQUEST.into());
-    }
+    relative.push_str(local_file_name);
+    let file_name = super::uploads::device_key(device.id, &relative)?;
 
     // A broken multipart body is the client's fault; only an S3 failure is ours.
     let client_error = AtomicBool::new(false);
