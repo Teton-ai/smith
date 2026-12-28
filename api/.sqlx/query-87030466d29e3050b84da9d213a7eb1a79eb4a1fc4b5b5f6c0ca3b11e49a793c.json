@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE device SET last_ping = NOW(), ip_address_id = $2\n        WHERE id = $1\n          AND NOT COALESCE(last_ping < NOW() - make_interval(secs => $3::double precision), FALSE)\n        RETURNING set_config('synchronous_commit', 'off', true)\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "set_config",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "87030466d29e3050b84da9d213a7eb1a79eb4a1fc4b5b5f6c0ca3b11e49a793c"
+}

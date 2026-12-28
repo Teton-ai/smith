@@ -907,19 +907,23 @@ async fn update_device_ping_with_ip(
     // Fast path for non-stale pings: one autocommit UPDATE without BEGIN/COMMIT.
     // Stale devices match 0 rows here so last_ping is never updated without
     // atomically closing/recording the outage in the fallback transaction.
+    // This commit does not wait for the WAL flush: the write holds a /home
+    // permit, so slow flushes would shed check-ins, and a ping lost in a
+    // database crash is replaced by the next poll.
     let updated = sqlx::query!(
         r#"
         UPDATE device SET last_ping = NOW(), ip_address_id = $2
         WHERE id = $1
           AND NOT COALESCE(last_ping < NOW() - make_interval(secs => $3::double precision), FALSE)
+        RETURNING set_config('synchronous_commit', 'off', true)
         "#,
         device_id,
         ip_id,
         DOWNTIME_STALE_AFTER_SECS,
     )
-    .execute(pool)
+    .fetch_optional(pool)
     .await?;
-    if updated.rows_affected() > 0 {
+    if updated.is_some() {
         return Ok(());
     }
 
@@ -1395,6 +1399,34 @@ pub enum RegistrationError {
     FailedToLogInLedger,
 }
 
+/// Logs `synchronous_commit` as each later write to `table` commits: a deferred
+/// trigger runs just before the commit, which is when Postgres reads the setting.
+#[cfg(test)]
+pub(crate) async fn record_commit_modes(pool: &PgPool, table: &str) -> anyhow::Result<()> {
+    sqlx::raw_sql(&format!(
+        "CREATE TABLE commit_mode (id SERIAL PRIMARY KEY, mode TEXT NOT NULL);
+         CREATE FUNCTION log_commit_mode() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO commit_mode (mode) VALUES (current_setting('synchronous_commit'));
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER log_commit_mode AFTER INSERT OR UPDATE ON {table}
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION log_commit_mode();"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn commit_modes(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT mode FROM commit_mode ORDER BY id")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
 /// Run against the compose Postgres (it has pg_partman and allows CREATE DATABASE):
 /// `DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 ///  cargo test -p api downtime_tests -- --ignored --test-threads=1`.
@@ -1668,6 +1700,31 @@ mod downtime_tests {
         assert_eq!(rows.len(), 1, "expected one outage row, got {rows:?}");
         assert_eq!(rows[0].0, silent_since);
         assert!(rows[0].1.is_some(), "outage still open: {rows:?}");
+        Ok(())
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs the compose Postgres; run with --test-threads=1"]
+    async fn only_the_ping_commit_skips_the_wal_flush(
+        options: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) -> anyhow::Result<()> {
+        // One connection, so a setting that outlived the ping would show up below.
+        let pool = options.max_connections(1).connect_with(connect).await?;
+        backdate_epoch(&pool).await?;
+        let ip: i64 = sqlx::query_scalar(
+            "INSERT INTO ip_address (ip_address) VALUES ('203.0.113.12') RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let fresh = insert_device(&pool, "async-ping", 10.0).await?;
+        let stale = insert_device(&pool, "sync-recovery", 120.0).await?;
+        record_commit_modes(&pool, "device").await?;
+
+        update_device_ping_with_ip(fresh, ip, &pool).await?;
+        update_device_ping_with_ip(stale, ip, &pool).await?;
+
+        assert_eq!(commit_modes(&pool).await?, ["off", "on"]);
         Ok(())
     }
 

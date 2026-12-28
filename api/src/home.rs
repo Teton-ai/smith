@@ -834,6 +834,8 @@ pub async fn save_service_statuses(
     // Join release_services up front so deleted service ids from a replica cache
     // are skipped instead of aborting the batch with a foreign key error. Unchanged
     // rows within the heartbeat window produce zero heap updates or WAL.
+    // The commit does not wait for the WAL flush, like the ping write: a database
+    // crash loses statuses and outages together, so the next poll writes both again.
     sqlx::query!(
         r#"
         WITH valid_input AS (
@@ -886,7 +888,7 @@ pub async fn save_service_statuses(
               AND o.service_name = w.service_name
               AND o.ended_at IS NULL
         )
-        SELECT COUNT(*) FROM upsert
+        SELECT COUNT(*), set_config('synchronous_commit', 'off', true) FROM upsert
         "#,
         device_id,
         &service_ids,
@@ -1804,6 +1806,8 @@ mod tests {
         .fetch_one(&pool)
         .await?;
 
+        crate::device::record_commit_modes(&pool, "device_service_status").await?;
+
         // Duplicate id in one payload: last value ("active") wins.
         save_service_statuses(
             device_id,
@@ -1836,6 +1840,8 @@ mod tests {
         .bind(brain_svc)
         .fetch_one(&pool)
         .await?;
+
+        assert_eq!(crate::device::commit_modes(&pool).await?, ["off", "off"]);
 
         // Identical poll within 5 minutes skips the update so checked_at stays untouched.
         tokio::time::sleep(Duration::from_millis(20)).await;
