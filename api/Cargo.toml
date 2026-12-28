@@ -71,5 +71,6 @@ uuid = { version = "1.0", features = ["v4"] }
 rand = "0.10.2"
 
 [dev-dependencies]
+sentry = { version = "0.45.0", features = ["test"] }
 tower = { version = "0.5.1", features = ["util"] }
 metrics-util = "0.11"
